@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass, field
 
 
@@ -395,6 +396,225 @@ def load_antibodies_from_csv(text: str) -> list[AntibodyResult]:
         results.append(AntibodyResult(normalize_specificity(row["specificity"]),
                                       int(row["mfi"])))
     return results
+
+
+# ---------------------------------------------------------------------------
+# 4b. Tabular import (Luminex SAB exports, LIS extracts)
+# ---------------------------------------------------------------------------
+#
+# Vendor exports disagree on column names and carry different amounts of
+# preamble, so rather than one parser per vendor there are two passes:
+#
+#   1. HEADER pass  - find a header row using a synonym list, then read the
+#                     specificity and MFI columns under it.
+#   2. SCAN pass    - if no header is recognised, look at every row for an
+#                     HLA-shaped token sitting next to a number.
+#
+# Rows that cannot be read are returned as `skipped`, never dropped: a
+# silently missing antibody turns a positive crossmatch into a negative one.
+#
+# Identifiers are deliberately not extracted. A real LIS report carries
+# patient name / MRN / DOB, and this module has no reason to touch them.
+
+SPECIFICITY_HEADERS = (
+    "specificity", "specificities", "antigen", "antigens", "bead",
+    "bead specificity", "allele", "hla", "target", "reactivity",
+)
+MFI_HEADERS = (
+    "normalized mfi", "normalised mfi", "adjusted mfi", "trimmed mean",
+    "nc adjusted", "baseline", "mfi", "nbg", "raw", "mean", "value",
+)
+
+_ALLELE_PAT = r"(?:A|B|C|DRB[1345]|DQA1|DQB1|DPA1|DPB1)\*\d{2,4}(?::\d{2,3})+[A-Z]?"
+_ANTIGEN_PAT = r"(?:Cw|DRB[345]|DR|DQA|DQ|DPB|DPA|DP|A|B|C)\d{1,3}"
+ALLELE_RE = re.compile(_ALLELE_PAT, re.IGNORECASE)
+# A cell that is *entirely* one specificity (optionally "HLA-" prefixed).
+SPEC_CELL_RE = re.compile(rf"^(?:HLA-)?(?:{_ALLELE_PAT}|{_ANTIGEN_PAT})$", re.IGNORECASE)
+# A 96-well plate position. Collides with serologic names (A1, B12), so a
+# column made only of these is a well column, not a specificity column.
+WELL_RE = re.compile(r"[A-H](?:[1-9]|1[0-2])", re.IGNORECASE)
+
+
+@dataclass
+class ImportedAntibody:
+    specificity: str
+    mfi: int
+    source_row: int           # 1-based row number in the uploaded file
+
+
+@dataclass
+class SkippedRow:
+    source_row: int
+    content: str
+    reason: str
+
+
+@dataclass
+class AntibodyImport:
+    antibodies: list[ImportedAntibody] = field(default_factory=list)
+    skipped: list[SkippedRow] = field(default_factory=list)
+    method: str = "none"              # "header" | "scan" | "none"
+    columns: tuple[str, str] | None = None   # detected (specificity, mfi) headers
+
+    def to_results(self) -> list[AntibodyResult]:
+        return [AntibodyResult(a.specificity, a.mfi) for a in self.antibodies]
+
+
+def _cell(value: object) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def parse_mfi(text: str) -> int | None:
+    """'11,200' / '11200.0' / ' 11200 ' -> 11200; anything else -> None."""
+    cleaned = text.replace(",", "").replace(" ", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return int(round(float(cleaned)))
+    except ValueError:
+        return None
+
+
+def sniff_rows(text: str) -> list[list[str]]:
+    """Split delimited text (comma, semicolon, tab or pipe) into rows."""
+    sample = "\n".join(text.splitlines()[:20])
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except csv.Error:
+        # Sniffing fails on single-column or ragged files; pick the most common.
+        counts = {d: sample.count(d) for d in ",;\t|"}
+        delimiter = max(counts, key=counts.get) if any(counts.values()) else ","
+    return [list(row) for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
+
+
+def _header_index(cells: list[str], synonyms: tuple[str, ...]) -> int | None:
+    """Column whose header equals a synonym, else one that contains it."""
+    for index, cell in enumerate(cells):
+        if cell in synonyms:
+            return index
+    for synonym in synonyms:                  # ordered: most specific first
+        for index, cell in enumerate(cells):
+            if synonym in cell:
+                return index
+    return None
+
+
+def parse_antibody_table(rows: list[list[str]],
+                         mfi_cutoff: int | None = None) -> AntibodyImport:
+    """Pull (specificity, MFI) pairs out of a Luminex/LIS table.
+
+    With `mfi_cutoff`, only specificities at or above it are returned — the
+    "import the positives only" case. Everything below is still reported in
+    `skipped`, so nothing disappears without a trace.
+    """
+    report = AntibodyImport()
+
+    def consider(spec_text: str, mfi_text: str, line: int, raw: str) -> None:
+        spec = re.sub(r"^HLA-", "", spec_text.strip(), flags=re.IGNORECASE)
+        mfi = parse_mfi(mfi_text)
+        if not spec:
+            return
+        if mfi is None:
+            report.skipped.append(SkippedRow(line, raw, f"MFI를 읽을 수 없음: {mfi_text!r}"))
+            return
+        if mfi_cutoff is not None and mfi < mfi_cutoff:
+            report.skipped.append(SkippedRow(line, raw, f"컷오프 미만 (MFI {mfi})"))
+            return
+        report.antibodies.append(
+            ImportedAntibody(normalize_specificity(spec), mfi, line))
+
+    # --- pass 1: header row ------------------------------------------------
+    for index, row in enumerate(rows[:40]):
+        cells = [_cell(c).lower() for c in row]
+        if not any(cells):
+            continue
+        spec_col = _header_index(cells, SPECIFICITY_HEADERS)
+        mfi_col = _header_index(cells, MFI_HEADERS)
+        if spec_col is None or mfi_col is None or spec_col == mfi_col:
+            continue
+        report.method = "header"
+        report.columns = (_cell(row[spec_col]), _cell(row[mfi_col]))
+        for offset, data_row in enumerate(rows[index + 1:], start=index + 2):
+            cells = [_cell(c) for c in data_row]
+            if not any(cells):
+                continue
+            raw = " | ".join(c for c in cells if c)
+            spec = cells[spec_col] if spec_col < len(cells) else ""
+            mfi = cells[mfi_col] if mfi_col < len(cells) else ""
+            if not spec:
+                report.skipped.append(SkippedRow(offset, raw, "specificity 칸이 비어 있음"))
+                continue
+            consider(spec, mfi, offset, raw)
+        return report
+
+    # --- pass 2: scan, deciding the columns once for the whole file --------
+    # Choosing per row goes wrong on a plate well ("B1"), which has the same
+    # shape as a serologic antigen. Columns are consistent, single cells aren't.
+    report.method = "scan"
+    width = max((len(r) for r in rows), default=0)
+    allele_votes = [0] * width
+    spec_votes = [0] * width
+    mfi_votes = [0] * width
+    well_only = [True] * width
+    for row in rows:
+        for index in range(min(len(row), width)):
+            cell = _cell(row[index])
+            if not cell:
+                continue
+            if ALLELE_RE.fullmatch(re.sub(r"^HLA-", "", cell, flags=re.IGNORECASE)):
+                allele_votes[index] += 1
+            if SPEC_CELL_RE.match(cell):
+                spec_votes[index] += 1
+            if parse_mfi(cell) is not None:
+                mfi_votes[index] += 1
+            if not WELL_RE.fullmatch(cell):
+                well_only[index] = False
+
+    def pick(votes: list[int], exclude: int | None = None) -> int | None:
+        best, best_count = None, 0
+        for index, count in enumerate(votes):
+            if index == exclude or count == 0 or well_only[index]:
+                continue
+            if count > best_count:
+                best, best_count = index, count
+        return best
+
+    # An allele column is unambiguous, so it wins over a serologic one.
+    spec_col = pick(allele_votes) if any(allele_votes) else pick(spec_votes)
+    mfi_col = pick(mfi_votes, exclude=spec_col)
+    if spec_col is None or mfi_col is None:
+        report.method = "none"
+        return report
+
+    for line, row in enumerate(rows, start=1):
+        cells = [_cell(c) for c in row]
+        if not any(cells):
+            continue
+        spec = cells[spec_col] if spec_col < len(cells) else ""
+        if not SPEC_CELL_RE.match(spec):
+            continue                      # preamble, titles, totals — not data
+        raw = " | ".join(c for c in cells if c)
+        consider(spec, cells[mfi_col] if mfi_col < len(cells) else "", line, raw)
+    if not report.antibodies and not report.skipped:
+        report.method = "none"
+    return report
+
+
+def extract_alleles(rows: list[list[str]]) -> list[str]:
+    """Every allele-shaped token in a table, in order, deduplicated.
+
+    Works on a typing export, a report extract, or pasted text, because it
+    matches the IMGT/HLA allele shape itself rather than a column position.
+    """
+    found: list[str] = []
+    for row in rows:
+        for cell in row:
+            for hit in ALLELE_RE.findall(_cell(cell)):
+                allele = normalize_allele(hit)
+                if allele not in found:
+                    found.append(allele)
+    return found
 
 
 def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:

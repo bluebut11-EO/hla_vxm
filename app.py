@@ -15,6 +15,8 @@ like to see. Synthetic data only; no PHI.
 
 import streamlit as st
 
+import io
+
 from hla_vxm import (
     Donor,
     Recipient,
@@ -22,6 +24,9 @@ from hla_vxm import (
     eplet_mismatch,
     unacceptable_antigens,
     load_antibodies_from_csv,
+    parse_antibody_table,
+    extract_alleles,
+    sniff_rows,
     DEFAULT_MFI_CUTOFF,
 )
 
@@ -47,30 +52,144 @@ with st.sidebar:
              "unacceptable antigens.",
     )
 
+# --- file import ----------------------------------------------------------
+# Lab data arrives as a Luminex export or an LIS extract, not as something
+# anyone wants to retype. Uploads are parsed in memory and never written to
+# disk, and nothing is applied until it has been shown in the review table.
+
+def read_rows(upload):
+    """Uploaded file -> rows. Raises ValueError with a readable message."""
+    name = upload.name.lower()
+    data = upload.getvalue()
+    if name.endswith((".xlsx", ".xlsm")):
+        try:
+            import openpyxl
+        except ImportError as exc:
+            raise ValueError("Excel을 읽으려면 openpyxl이 필요합니다 "
+                             "(pip install openpyxl).") from exc
+        book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        sheet = book[book.sheetnames[0]]
+        return [["" if c is None else str(c) for c in row]
+                for row in sheet.iter_rows(values_only=True)]
+    for encoding in ("utf-8-sig", "cp949", "latin-1"):
+        try:
+            return sniff_rows(data.decode(encoding))
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("텍스트 인코딩을 인식하지 못했습니다.")
+
+
+def import_file(upload, state_key, parse, signature_key):
+    """Parse an upload once per file and stash the result in session state."""
+    if upload is None:
+        return None
+    signature = (upload.name, upload.size)
+    if st.session_state.get(signature_key) != signature:
+        try:
+            parse(read_rows(upload))
+        except ValueError as exc:
+            st.session_state[signature_key] = signature
+            st.session_state[state_key] = ("error", str(exc))
+            return st.session_state[state_key]
+        st.session_state[signature_key] = signature
+    return st.session_state.get(state_key)
+
+
+DEFAULT_DONOR = "A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01"
+DEFAULT_ANTIBODIES = "B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3800\nB8,1500"
+DEFAULT_RECIPIENT = ("A*01:01\nA*23:01\nB*44:02\nB*35:01\n"
+                     "DRB1*01:01\nDRB1*15:01\nDQB1*06:02")
+for key, default in (("donor_text", DEFAULT_DONOR),
+                     ("antibody_text", DEFAULT_ANTIBODIES),
+                     ("recipient_text", DEFAULT_RECIPIENT)):
+    st.session_state.setdefault(key, default)
+
+with st.expander("📂 파일에서 가져오기 (Luminex CSV / Excel / 타이핑 export)"):
+    st.caption("업로드한 파일은 메모리에서만 처리되고 저장되지 않습니다. "
+               "환자 식별정보는 추출하지 않습니다. 실제 환자 파일 대신 "
+               "비식별 데이터를 사용하세요.")
+    import_cutoff = st.checkbox(
+        "컷오프 이상(양성)만 가져오기", value=True,
+        help="체크를 풀면 모든 비드를 가져와 화면에서 직접 확인할 수 있습니다.")
+
+    up_left, up_right = st.columns(2)
+
+    with up_left:
+        ab_file = st.file_uploader("항체 결과 (Luminex SAB)", type=["csv", "tsv", "txt", "xlsx"],
+                                   key="ab_file")
+
+        def parse_antibodies(rows):
+            cutoff = mfi_cutoff if import_cutoff else None
+            st.session_state["ab_import"] = ("ok", parse_antibody_table(rows, cutoff))
+
+        state = import_file(ab_file, "ab_import", parse_antibodies, "_ab_sig")
+        if state and state[0] == "error":
+            st.error(state[1])
+        elif state:
+            report = state[1]
+            if report.method == "none":
+                st.error("특이도와 MFI 열을 찾지 못했습니다. 파일 구조를 확인해 주세요.")
+            else:
+                source = (f"열 인식: **{report.columns[0]}** / **{report.columns[1]}**"
+                          if report.columns else "열 이름 없이 패턴으로 인식")
+                st.success(f"{len(report.antibodies)}건 인식 — {source}")
+                if report.antibodies:
+                    st.dataframe([{"행": a.source_row, "특이도": a.specificity, "MFI": a.mfi}
+                                  for a in report.antibodies],
+                                 use_container_width=True, hide_index=True)
+                if report.skipped:
+                    with st.expander(f"가져오지 않은 행 {len(report.skipped)}건"):
+                        st.dataframe([{"행": s.source_row, "이유": s.reason, "내용": s.content}
+                                      for s in report.skipped],
+                                     use_container_width=True, hide_index=True)
+                if report.antibodies and st.button("↓ 항체 입력란에 넣기", key="apply_ab"):
+                    st.session_state["antibody_text"] = "\n".join(
+                        f"{a.specificity},{a.mfi}" for a in report.antibodies)
+                    st.rerun()
+
+    with up_right:
+        ty_file = st.file_uploader("HLA 타이핑 (공여자/수혜자)", type=["csv", "tsv", "txt", "xlsx"],
+                                   key="ty_file")
+
+        def parse_typing(rows):
+            st.session_state["ty_import"] = ("ok", extract_alleles(rows))
+
+        state = import_file(ty_file, "ty_import", parse_typing, "_ty_sig")
+        if state and state[0] == "error":
+            st.error(state[1])
+        elif state:
+            alleles = state[1]
+            if not alleles:
+                st.error("대립유전자(A*02:01 형식)를 찾지 못했습니다.")
+            else:
+                st.success(f"{len(alleles)}개 인식")
+                st.code("\n".join(alleles))
+                target = st.radio("어디에 넣을까요?", ["공여자", "수혜자"],
+                                  horizontal=True, key="ty_target")
+                if st.button("↓ 타이핑 입력란에 넣기", key="apply_ty"):
+                    key = "donor_text" if target == "공여자" else "recipient_text"
+                    st.session_state[key] = "\n".join(alleles)
+                    st.rerun()
+
 # --- inputs ---------------------------------------------------------------
 left, right = st.columns(2)
 
 with left:
     st.subheader("Donor typing")
     donor_text = st.text_area(
-        "Alleles (one per line)",
-        value="A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01",
-        height=190,
+        "Alleles (one per line)", key="donor_text", height=190,
     )
 
 with right:
     st.subheader("Recipient antibodies")
     antibody_text = st.text_area(
-        "specificity,mfi (one per line)",
-        value="B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3800\nB8,1500",
-        height=190,
+        "specificity,mfi (one per line)", key="antibody_text", height=190,
     )
 
 st.subheader("Recipient HLA typing (for eplet mismatch)")
 recipient_typing_text = st.text_area(
     "Recipient's own alleles (one per line) — leave empty to skip eplet analysis",
-    value="A*01:01\nA*23:01\nB*44:02\nB*35:01\nDRB1*01:01\nDRB1*15:01\nDQB1*06:02",
-    height=170,
+    key="recipient_text", height=170,
 )
 
 # --- run ------------------------------------------------------------------

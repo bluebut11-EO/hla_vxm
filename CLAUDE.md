@@ -36,6 +36,18 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   no eplet data. The `EPLETS` table and `EPLET_HIGH_RISK_THRESHOLD` cut-offs are
   ILLUSTRATIVE teaching data, not the HLA Eplet Registry.
 
+## File import (`parse_antibody_table`, `extract_alleles`)
+- Vendor exports disagree on column names, so there is no per-vendor parser.
+  Two passes instead: a HEADER pass (synonym lists in `SPECIFICITY_HEADERS` /
+  `MFI_HEADERS`) and, failing that, a SCAN pass.
+- The SCAN pass votes on COLUMNS, never on single cells: a plate well ("B1")
+  has the same shape as a serologic antigen, and `WELL_RE` excludes a column
+  made only of wells. Allele-shaped columns outrank serologic ones.
+- Unreadable rows go to `skipped` with a reason. A silently dropped antibody
+  turns a positive crossmatch negative, so nothing may vanish quietly.
+- Never extract patient identifiers (name/MRN/DOB), and never write uploads to
+  disk — `app.py` parses in memory only.
+
 ## Run
     pip install -r requirements.txt
     streamlit run app.py        # opens http://localhost:8501
