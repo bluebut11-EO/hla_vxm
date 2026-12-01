@@ -559,10 +559,10 @@ def parse_antibody_table(rows: list[list[str]],
         if not spec:
             return
         if mfi is None:
-            report.skipped.append(SkippedRow(line, raw, f"MFI를 읽을 수 없음: {mfi_text!r}"))
+            report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
         if mfi_cutoff is not None and mfi < mfi_cutoff:
-            report.skipped.append(SkippedRow(line, raw, f"컷오프 미만 (MFI {mfi})"))
+            report.skipped.append(SkippedRow(line, raw, f"Below cutoff (MFI {mfi})"))
             return
         report.antibodies.append(
             ImportedAntibody(normalize_specificity(spec), mfi, line))
@@ -600,7 +600,7 @@ def parse_antibody_table(rows: list[list[str]],
                 # failed row; only flag it when it carries a number we ignored.
                 if parse_mfi(mfi) is not None:
                     report.skipped.append(
-                        SkippedRow(offset, raw, f"특이도로 보이지 않음: {spec!r}"))
+                        SkippedRow(offset, raw, f"Not a specificity: {spec!r}"))
                 continue
             consider(spec, mfi, offset, raw)
         return report
@@ -940,11 +940,11 @@ def normalize_well(run: LuminexRun,
     """
     well = run.well(sample)
     if well is None:
-        raise ValueError(f"'{sample}' 웰/검체를 찾을 수 없습니다.")
+        raise ValueError(f"No well or sample named {sample!r}.")
 
     control = run.well(negative_serum) if negative_serum else None
     if negative_serum and control is None:
-        raise ValueError(f"음성대조 '{negative_serum}' 웰을 찾을 수 없습니다.")
+        raise ValueError(f"No negative-control well named {negative_serum!r}.")
 
     def nc_value(target: Well) -> float | None:
         values = [target.values[b] for b in bead_map.negative_control
@@ -962,15 +962,15 @@ def normalize_well(run: LuminexRun,
         flags: list[str] = []
 
         if role == "antigen" and specificity is None:
-            flags.append("로트 파일에 없는 비드")
+            flags.append("not in lot file")
 
         count = well.counts.get(bead_id)
         if count is not None and count < min_count:
-            flags.append(f"비드 수 부족 ({count} < {min_count})")
+            flags.append(f"low bead count ({count} < {min_count})")
 
         bc = None if sample_nc is None else raw - sample_nc
         if sample_nc is None:
-            flags.append("음성대조 비드 없음 — BC 계산 불가")
+            flags.append("no negative-control bead - BC unavailable")
 
         nbg = None
         if bc is not None and control is not None and control_nc is not None:
@@ -1034,20 +1034,20 @@ def run_qc(results: list[BeadResult], bead_map: BeadMap) -> list[str]:
     """Run-level checks a lab would look at before trusting any result."""
     problems: list[str] = []
     if not bead_map.negative_control:
-        problems.append("로트 파일에 음성대조(NC) 비드가 지정되지 않았습니다.")
+        problems.append("Lot file defines no negative-control (NC) bead.")
     positives = [b for b in results if b.role == "PC"]
     if not positives:
-        problems.append("양성대조(PC) 비드를 찾지 못했습니다.")
+        problems.append("No positive-control (PC) bead found.")
     elif max(b.raw for b in positives) < 1000:
-        problems.append("양성대조 비드 신호가 낮습니다 — 검사 실패 가능성.")
-    weak = [b for b in results if any("비드 수 부족" in f for f in b.flags)]
+        problems.append("Positive-control signal is low - the run may have failed.")
+    weak = [b for b in results if any("low bead count" in f for f in b.flags)]
     if weak:
-        problems.append(f"비드 수가 부족한 region {len(weak)}개 "
-                        f"(예: {', '.join(str(b.bead_id) for b in weak[:5])})")
-    unmapped = [b for b in results if any("로트 파일에 없는" in f for f in b.flags)]
+        problems.append(f"{len(weak)} bead region(s) with too few events "
+                        f"(e.g. {', '.join(str(b.bead_id) for b in weak[:5])})")
+    unmapped = [b for b in results if any("not in lot file" in f for f in b.flags)]
     if unmapped:
-        problems.append(f"로트 파일에 없는 비드 region {len(unmapped)}개 — "
-                        "로트 번호가 맞는지 확인하세요.")
+        problems.append(f"{len(unmapped)} bead region(s) missing from the lot file - "
+                        "check that the lot number matches.")
     return problems
 
 
