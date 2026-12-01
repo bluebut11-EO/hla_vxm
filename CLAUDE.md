@@ -48,6 +48,19 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - Never extract patient identifiers (name/MRN/DOB), and never write uploads to
   disk — `app.py` parses in memory only.
 
+## Luminex raw data (`parse_xponent_csv`, `normalize_well`)
+- An xPONENT export has bead REGIONS, not HLA. The lot-specific bead map
+  (region -> specificity) is a second, user-supplied input. Never bundle one:
+  it is vendor/lot property and belongs to the lab that bought the kit.
+- Normalization: `BC = raw - NC bead`, `NBG = BC(sample) - BC(control serum)`.
+  Which value a lab reports, and its cutoff, is SOP + lot IFU, not our choice.
+- QC problems become `flags` on the bead, and flagged beads are EXCLUDED from
+  antibody calls by default: a weak bead and a true negative look identical.
+- SAB beads are named as alleles (`B*07:02`) but the crossmatch compares
+  serologic antigens (`B7`). `beads_to_antibodies` converts, and returns
+  anything it could not convert in `unconverted` — keeping an allele in the
+  list would read as "no antibody" against a donor antigen.
+
 ## Run
     pip install -r requirements.txt
     streamlit run app.py        # opens http://localhost:8501

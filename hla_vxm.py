@@ -617,6 +617,355 @@ def extract_alleles(rows: list[list[str]]) -> list[str]:
     return found
 
 
+# ---------------------------------------------------------------------------
+# 4c. Luminex raw data (xPONENT export) -> normalized antibody results
+# ---------------------------------------------------------------------------
+#
+# A raw xPONENT CSV knows nothing about HLA: it reports a fluorescence value
+# per BEAD REGION per well. Turning that into antibody specificities needs a
+# second input, the kit's lot-specific bead map (region -> specificity), which
+# ships with the kit. This module never bundles one.
+#
+# The arithmetic below is the published background-subtraction used by
+# single-antigen bead kits. The exact value a lab reports (raw / BC / NBG) and
+# its cutoff belong to that lab's SOP and the lot's IFU, not to this file.
+#
+#   BC (n)  = raw(n) - raw(NC bead)                     within one well
+#   NBG(n)  = BC_sample(n) - BC_negative_control_serum(n)
+#
+# NBG subtracts the serum's own non-specific binding, which is why a negative
+# control serum well has to be identified before NBG can be computed at all.
+
+MIN_BEAD_COUNT = 100          # below this a bead region is statistically weak
+
+NEGATIVE_CONTROL_NAMES = ("negative control", "neg control", "negative", "nc")
+POSITIVE_CONTROL_NAMES = ("positive control", "pos control", "positive", "pc")
+BEAD_ID_HEADERS = ("bead id", "bead region", "region", "bead", "id")
+
+_LOCATION_RE = re.compile(r"\(\s*\d+\s*,\s*([A-H]\d{1,2})\s*\)", re.IGNORECASE)
+
+
+@dataclass
+class BeadMap:
+    """Lot-specific bead region -> specificity, plus the control bead roles."""
+    specificities: dict[int, str] = field(default_factory=dict)
+    negative_control: set[int] = field(default_factory=set)
+    positive_control: set[int] = field(default_factory=set)
+
+    def role(self, bead_id: int) -> str:
+        if bead_id in self.negative_control:
+            return "NC"
+        if bead_id in self.positive_control:
+            return "PC"
+        return "antigen"
+
+
+@dataclass
+class Well:
+    location: str                                  # "A1"
+    sample: str                                    # sample name as exported
+    values: dict[int, float] = field(default_factory=dict)   # bead id -> value
+    counts: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class LuminexRun:
+    wells: list[Well] = field(default_factory=list)
+    data_type: str = ""                   # the block actually used
+    available: list[str] = field(default_factory=list)
+
+    def well(self, key: str) -> Well | None:
+        for w in self.wells:
+            if key in (w.location, w.sample):
+                return w
+        return None
+
+
+@dataclass
+class BeadResult:
+    bead_id: int
+    specificity: str | None       # None when the lot map has no entry
+    role: str                     # "antigen" | "NC" | "PC"
+    raw: float
+    bc: float | None              # background-corrected
+    nbg: float | None             # normalized against a negative control serum
+    count: int | None
+    flags: list[str] = field(default_factory=list)
+
+    def value(self, kind: str) -> float | None:
+        return {"raw": self.raw, "bc": self.bc, "nbg": self.nbg}.get(kind)
+
+
+def parse_bead_map(rows: list[list[str]]) -> BeadMap:
+    """Read a lot file: one row per bead region, with its specificity."""
+    bead_map = BeadMap()
+    header_at = None
+    id_col = spec_col = None
+    for index, row in enumerate(rows[:40]):
+        cells = [_cell(c).lower() for c in row]
+        if not any(cells):
+            continue
+        id_col = _header_index(cells, BEAD_ID_HEADERS)
+        spec_col = _header_index(cells, SPECIFICITY_HEADERS)
+        if id_col is not None and spec_col is not None and id_col != spec_col:
+            header_at = index
+            break
+    if header_at is None:        # no header: assume "id, specificity"
+        header_at, id_col, spec_col = -1, 0, 1
+
+    for row in rows[header_at + 1:]:
+        cells = [_cell(c) for c in row]
+        if len(cells) <= max(id_col, spec_col) or not any(cells):
+            continue
+        try:
+            bead_id = int(float(cells[id_col]))
+        except ValueError:
+            continue
+        spec = cells[spec_col]
+        lowered = spec.lower()
+        if any(name in lowered for name in NEGATIVE_CONTROL_NAMES):
+            bead_map.negative_control.add(bead_id)
+        elif any(name in lowered for name in POSITIVE_CONTROL_NAMES):
+            bead_map.positive_control.add(bead_id)
+        elif spec:
+            bead_map.specificities[bead_id] = re.sub(
+                r"^HLA-", "", spec, flags=re.IGNORECASE)
+    return bead_map
+
+
+def parse_xponent_csv(text: str, data_type: str | None = None) -> LuminexRun:
+    """Parse an xPONENT export into one well per row of the chosen data block.
+
+    The export is a series of blocks, each introduced by a `DataType:` line and
+    laid out with bead regions as columns:
+
+        DataType:,Median
+        Location,Sample,Total Events,1,2,3,...
+        1(1,A1),Patient-01,200,1234,88,...
+
+    `Count` is read alongside, because a bead region with too few events is a
+    QC failure rather than a low result.
+    """
+    blocks: dict[str, list[list[str]]] = {}
+    order: list[str] = []
+    current: str | None = None
+    for row in sniff_rows(text):
+        cells = [_cell(c) for c in row]
+        if not any(cells):
+            continue
+        if cells[0].rstrip(":").strip().lower() == "datatype":
+            current = next((c for c in cells[1:] if c), "Unnamed")
+            blocks.setdefault(current, [])
+            if current not in order:
+                order.append(current)
+            continue
+        if current is not None:
+            blocks[current].append(cells)
+    if not blocks:                      # a plain table with no DataType markers
+        rows = [[_cell(c) for c in row] for row in sniff_rows(text)]
+        blocks, order, current = {"Median": rows}, ["Median"], "Median"
+
+    chosen = data_type
+    if chosen not in blocks:
+        chosen = next((name for name in ("Median", "Net MFI", "Result", "Avg")
+                       if name in blocks), order[0])
+
+    def read_block(name: str) -> dict[str, dict[int, float]]:
+        """{well location: {bead id: value}} for one block."""
+        rows = blocks.get(name, [])
+        out: dict[str, dict[int, float]] = {}
+        header = None
+        for cells in rows:
+            lowered = [c.lower() for c in cells]
+            if header is None:
+                if any(c.startswith("location") for c in lowered):
+                    header = cells
+                continue
+            location = _location(cells[0] if cells else "")
+            if location is None:
+                continue
+            values: dict[int, float] = {}
+            for index, head in enumerate(header):
+                if index >= len(cells) or not head.strip().isdigit():
+                    continue
+                number = parse_mfi(cells[index])
+                if number is not None:
+                    values[int(head)] = float(number)
+            out[location] = values
+        return out
+
+    medians = read_block(chosen)
+    counts = read_block("Count") if "Count" in blocks else {}
+    samples = _sample_names(blocks.get(chosen, []))
+
+    run = LuminexRun(data_type=chosen, available=order)
+    for location, values in medians.items():
+        run.wells.append(Well(
+            location=location,
+            sample=samples.get(location, location),
+            values=values,
+            counts={k: int(v) for k, v in counts.get(location, {}).items()},
+        ))
+    return run
+
+
+def _location(cell: str) -> str | None:
+    """'1(1,A1)' -> 'A1';  'A1' -> 'A1';  anything else -> None."""
+    match = _LOCATION_RE.search(cell)
+    if match:
+        return match.group(1).upper()
+    cell = cell.strip().strip('"')
+    return cell.upper() if WELL_RE.fullmatch(cell) else None
+
+
+def _sample_names(rows: list[list[str]]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    header = None
+    for cells in rows:
+        if header is None:
+            if cells and cells[0].lower().startswith("location"):
+                header = [c.lower() for c in cells]
+            continue
+        location = _location(cells[0] if cells else "")
+        if location is None:
+            continue
+        try:
+            column = header.index("sample")
+        except ValueError:
+            continue
+        if column < len(cells) and cells[column]:
+            names[location] = cells[column]
+    return names
+
+
+def normalize_well(run: LuminexRun,
+                   sample: str,
+                   bead_map: BeadMap,
+                   negative_serum: str | None = None,
+                   min_count: int = MIN_BEAD_COUNT) -> list[BeadResult]:
+    """Background-correct one well, and normalize it if a control serum is given.
+
+    QC problems are attached to each bead as `flags` instead of being silently
+    corrected: a weak bead region and a true negative look identical in the
+    number alone.
+    """
+    well = run.well(sample)
+    if well is None:
+        raise ValueError(f"'{sample}' 웰/검체를 찾을 수 없습니다.")
+
+    control = run.well(negative_serum) if negative_serum else None
+    if negative_serum and control is None:
+        raise ValueError(f"음성대조 '{negative_serum}' 웰을 찾을 수 없습니다.")
+
+    def nc_value(target: Well) -> float | None:
+        values = [target.values[b] for b in bead_map.negative_control
+                  if b in target.values]
+        return min(values) if values else None
+
+    sample_nc = nc_value(well)
+    control_nc = nc_value(control) if control else None
+
+    results: list[BeadResult] = []
+    for bead_id in sorted(well.values):
+        raw = well.values[bead_id]
+        role = bead_map.role(bead_id)
+        specificity = bead_map.specificities.get(bead_id)
+        flags: list[str] = []
+
+        if role == "antigen" and specificity is None:
+            flags.append("로트 파일에 없는 비드")
+
+        count = well.counts.get(bead_id)
+        if count is not None and count < min_count:
+            flags.append(f"비드 수 부족 ({count} < {min_count})")
+
+        bc = None if sample_nc is None else raw - sample_nc
+        if sample_nc is None:
+            flags.append("음성대조 비드 없음 — BC 계산 불가")
+
+        nbg = None
+        if bc is not None and control is not None and control_nc is not None:
+            control_raw = control.values.get(bead_id)
+            if control_raw is not None:
+                nbg = bc - (control_raw - control_nc)
+
+        results.append(BeadResult(bead_id, specificity, role, raw, bc, nbg,
+                                  count, flags))
+    return results
+
+
+@dataclass
+class AntibodyCall:
+    antibodies: list[AntibodyResult] = field(default_factory=list)
+    unconverted: list[str] = field(default_factory=list)  # no serologic equivalent
+    excluded: list[str] = field(default_factory=list)     # dropped on QC flags
+
+
+def beads_to_antibodies(results: list[BeadResult],
+                        value: str = "nbg",
+                        cutoff: int = DEFAULT_MFI_CUTOFF,
+                        skip_flagged: bool = True) -> AntibodyCall:
+    """Positive antigen beads -> antibody specificities, strongest value first.
+
+    Two things are deliberately explicit rather than silent:
+
+    * SAB beads are named as alleles (`B*07:02`) while the crossmatch compares
+      serologic antigens (`B7`). An allele with no equivalent in the table is
+      returned in `unconverted` — left in the list it would simply never match
+      a donor antigen, which reads as a negative crossmatch.
+    * A bead that failed QC is excluded, not reported: too few events and a
+      true negative look the same in the number alone.
+    """
+    call = AntibodyCall()
+    strongest: dict[str, int] = {}
+    for bead in results:
+        if bead.role != "antigen" or not bead.specificity:
+            continue
+        if skip_flagged and bead.flags:
+            call.excluded.append(f"{bead.specificity} ({'; '.join(bead.flags)})")
+            continue
+        number = bead.value(value)
+        if number is None or number < cutoff:
+            continue
+
+        specificity = bead.specificity
+        if "*" in specificity:                       # allele -> serologic
+            serologic = SEROLOGIC_EQUIVALENTS.get(normalize_allele(specificity))
+            if serologic is None:
+                if specificity not in call.unconverted:
+                    call.unconverted.append(specificity)
+                continue
+            specificity = serologic
+        name = normalize_specificity(specificity)
+        strongest[name] = max(strongest.get(name, 0), int(round(number)))
+
+    call.antibodies = [AntibodyResult(name, mfi)
+                       for name, mfi in sorted(strongest.items(),
+                                               key=lambda kv: -kv[1])]
+    return call
+
+
+def run_qc(results: list[BeadResult], bead_map: BeadMap) -> list[str]:
+    """Run-level checks a lab would look at before trusting any result."""
+    problems: list[str] = []
+    if not bead_map.negative_control:
+        problems.append("로트 파일에 음성대조(NC) 비드가 지정되지 않았습니다.")
+    positives = [b for b in results if b.role == "PC"]
+    if not positives:
+        problems.append("양성대조(PC) 비드를 찾지 못했습니다.")
+    elif max(b.raw for b in positives) < 1000:
+        problems.append("양성대조 비드 신호가 낮습니다 — 검사 실패 가능성.")
+    weak = [b for b in results if any("비드 수 부족" in f for f in b.flags)]
+    if weak:
+        problems.append(f"비드 수가 부족한 region {len(weak)}개 "
+                        f"(예: {', '.join(str(b.bead_id) for b in weak[:5])})")
+    unmapped = [b for b in results if any("로트 파일에 없는" in f for f in b.flags)]
+    if unmapped:
+        problems.append(f"로트 파일에 없는 비드 region {len(unmapped)}개 — "
+                        "로트 번호가 맞는지 확인하세요.")
+    return problems
+
+
 def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:
     line = "=" * 60
     out = [line,

@@ -27,6 +27,11 @@ from hla_vxm import (
     parse_antibody_table,
     extract_alleles,
     sniff_rows,
+    parse_xponent_csv,
+    parse_bead_map,
+    normalize_well,
+    beads_to_antibodies,
+    run_qc,
     DEFAULT_MFI_CUTOFF,
 )
 
@@ -170,6 +175,89 @@ with st.expander("📂 파일에서 가져오기 (Luminex CSV / Excel / 타이�
                     key = "donor_text" if target == "공여자" else "recipient_text"
                     st.session_state[key] = "\n".join(alleles)
                     st.rerun()
+
+with st.expander("🧪 Luminex raw CSV 분석 (xPONENT + 로트 파일)"):
+    st.caption("xPONENT raw export에는 비드 region 번호와 형광값만 있고 HLA 정보가 "
+               "없습니다. 키트에 동봉된 로트 파일(region → 특이도)을 함께 올려야 "
+               "분석할 수 있습니다. 정규화 방식과 컷오프는 각 검사실 SOP와 로트 "
+               "IFU를 따라야 하며, 이 화면의 기본값은 참고용입니다.")
+
+    raw_col, lot_col = st.columns(2)
+    raw_file = raw_col.file_uploader("xPONENT raw CSV", type=["csv", "txt"], key="raw_file")
+    lot_file = lot_col.file_uploader("비드 로트 파일", type=["csv", "tsv", "txt", "xlsx"],
+                                     key="lot_file")
+
+    if raw_file and lot_file:
+        try:
+            run = parse_xponent_csv(
+                raw_file.getvalue().decode("utf-8-sig", errors="replace"))
+            bead_map = parse_bead_map(read_rows(lot_file))
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            if not run.wells:
+                st.error("웰을 찾지 못했습니다. Location / Sample 열이 있는지 확인하세요.")
+            elif not bead_map.specificities:
+                st.error("로트 파일에서 비드 region과 특이도를 읽지 못했습니다.")
+            else:
+                st.info(f"블록 **{run.data_type}** 사용 "
+                        f"(파일 내 블록: {', '.join(run.available)}) · "
+                        f"웰 {len(run.wells)}개 · 로트 비드 {len(bead_map.specificities)}개")
+
+                labels = [f"{w.location} — {w.sample}" for w in run.wells]
+                pick_col, ctrl_col, kind_col = st.columns(3)
+                sample_at = pick_col.selectbox("검체 웰", range(len(labels)),
+                                               format_func=lambda i: labels[i])
+                control_choice = ctrl_col.selectbox(
+                    "음성대조 혈청 웰", ["(없음)"] + labels,
+                    help="NBG 계산에 필요합니다. 없으면 BC까지만 계산됩니다.")
+                value_kind = kind_col.selectbox(
+                    "사용할 값", ["nbg", "bc", "raw"], format_func=lambda k:
+                    {"nbg": "NBG (정규화)", "bc": "BC (배경보정)", "raw": "Raw MFI"}[k])
+
+                control = (None if control_choice == "(없음)"
+                           else run.wells[labels.index(control_choice)].location)
+                try:
+                    beads = normalize_well(run, run.wells[sample_at].location,
+                                           bead_map, negative_serum=control)
+                except ValueError as exc:
+                    st.error(str(exc))
+                    beads = []
+
+                if beads:
+                    for problem in run_qc(beads, bead_map):
+                        st.warning(f"QC: {problem}")
+
+                    call = beads_to_antibodies(beads, value_kind, mfi_cutoff)
+                    st.success(f"컷오프 {mfi_cutoff} 이상 양성 특이도 "
+                               f"{len(call.antibodies)}건")
+                    if call.antibodies:
+                        st.dataframe([{"특이도": a.specificity, value_kind.upper(): a.mfi}
+                                      for a in call.antibodies],
+                                     use_container_width=True, hide_index=True)
+                    if call.unconverted:
+                        st.warning("혈청형 등가가 없어 교차시험에 쓸 수 없는 대립유전자: "
+                                   + ", ".join(call.unconverted))
+                    if call.excluded:
+                        with st.expander(f"QC로 제외된 비드 {len(call.excluded)}개"):
+                            st.write("\n".join(f"- {e}" for e in call.excluded))
+
+                    with st.expander("비드별 상세"):
+                        st.dataframe([{
+                            "Region": b.bead_id,
+                            "특이도": b.specificity or "-",
+                            "역할": b.role,
+                            "Raw": round(b.raw),
+                            "BC": None if b.bc is None else round(b.bc),
+                            "NBG": None if b.nbg is None else round(b.nbg),
+                            "Count": b.count,
+                            "경고": "; ".join(b.flags) or "",
+                        } for b in beads], use_container_width=True, hide_index=True)
+
+                    if call.antibodies and st.button("↓ 항체 입력란에 넣기", key="apply_raw"):
+                        st.session_state["antibody_text"] = "\n".join(
+                            f"{a.specificity},{a.mfi}" for a in call.antibodies)
+                        st.rerun()
 
 # --- inputs ---------------------------------------------------------------
 left, right = st.columns(2)
