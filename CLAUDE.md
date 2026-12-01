@@ -1,0 +1,48 @@
+# hla_vxm — HLA Virtual Crossmatch
+
+A small, self-contained virtual crossmatch (vXM) engine for HLA / immunogenetics,
+with a Streamlit web UI. It bridges molecular HLA typing -> serologic antigen
+equivalents -> a predicted donor/recipient crossmatch result.
+
+**Portfolio project.** The goal is a clean, reviewable demonstration of HLA domain
+logic implemented in well-structured Python. Favor readability over cleverness.
+
+## Data & safety
+- All data in this repo is SYNTHETIC and de-identified. Never add real patient
+  data (PHI): no real typings, antibody results, names, or identifiers.
+- The reference tables in `hla_vxm.py` (serologic equivalents, split->broad map)
+  are small ILLUSTRATIVE subsets. A production version would load the official
+  UNOS antigen-equivalency tables and the IMGT/HLA WHO dictionary.
+
+## Files
+- `hla_vxm.py` — the engine (no UI). Allele->serologic conversion, MFI-cutoff
+  unacceptable-antigen derivation, broad/split-aware crossmatch, report formatting.
+- `app.py` — the Streamlit UI. It only builds the screen; it imports all logic
+  from `hla_vxm.py`. Keep this engine/UI separation intact.
+- `requirements.txt` — dependencies (streamlit).
+
+## Domain logic (so edits stay correct)
+- A donor allele (e.g. `A*02:01`) maps to a serologic antigen (`A2`).
+- The recipient's "unacceptable antigens" (UA) are the antibody specificities
+  with MFI >= the cutoff (default 3000).
+- Crossmatch is POSITIVE if a donor antigen is directly in the UA set, OR its
+  broad parent is in the UA set (a broad-reactive antibody covers its splits).
+  A split-specific antibody does NOT flag a sibling split.
+- Unmapped alleles are surfaced as indeterminate, never silently dropped.
+- Eplet mismatch (HLAMatchmaker principle, `eplet_mismatch`): a donor eplet is a
+  mismatch only if it is absent from ALL of the recipient's own alleles of the
+  same HLA class (intra- and inter-locus). Reported per locus beside the classic
+  antigen-mismatch count. A locus is "indeterminate" if any relevant allele has
+  no eplet data. The `EPLETS` table and `EPLET_HIGH_RISK_THRESHOLD` cut-offs are
+  ILLUSTRATIVE teaching data, not the HLA Eplet Registry.
+
+## Run
+    pip install -r requirements.txt
+    streamlit run app.py        # opens http://localhost:8501
+    python3 hla_vxm.py          # runs the engine's demo in the terminal
+
+## Working notes
+- Korean explanations are welcome.
+- Keep `hla_vxm.py` importable and free of side effects at import time, so
+  `app.py` and any future tests keep working.
+- Prefer small, clearly explained changes over large rewrites.
