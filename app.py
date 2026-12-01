@@ -31,6 +31,15 @@ from hla_vxm import (
     normalize_well,
     beads_to_antibodies,
     run_qc,
+    compare_typing,
+    assess_haplotypes,
+    interpret,
+    RELATIONSHIP_EXPECTATION,
+    SOT_LOCI,
+    SOT_LOCI_EXTENDED,
+    HSCT_LOCI_8,
+    HSCT_LOCI_10,
+    HSCT_LOCI_12,
     DEFAULT_MFI_CUTOFF,
 )
 
@@ -102,6 +111,34 @@ st.markdown(
 
 # --- settings -------------------------------------------------------------
 with st.sidebar:
+    st.header("Transplant setting")
+    transplant = st.radio(
+        "Transplant type", ["solid_organ", "hsct"],
+        format_func=lambda k: {"solid_organ": "Solid organ",
+                               "hsct": "Haematopoietic cell (BMT)"}[k],
+        help="Solid organ scores antigen mismatch in the host-versus-graft "
+             "direction only. HSCT scores allele-level match in both "
+             "directions, because the graft carries a donor immune system.")
+
+    relationship = st.selectbox(
+        "Donor relationship", list(RELATIONSHIP_EXPECTATION),
+        format_func=str.capitalize,
+        help="A stated relationship is checked against the haplotype sharing "
+             "the typings actually show.")
+
+    if transplant == "hsct":
+        grade = st.radio("Match grade", ["8/8", "10/10", "12/12"], index=1,
+                         horizontal=True)
+        match_loci = {"8/8": HSCT_LOCI_8, "10/10": HSCT_LOCI_10,
+                      "12/12": HSCT_LOCI_12}[grade]
+        match_level = "allele"
+    else:
+        grade = st.radio("Loci compared", ["A, B, DR", "A, B, C, DR, DQ"],
+                         index=0, horizontal=True)
+        match_loci = SOT_LOCI if grade == "A, B, DR" else SOT_LOCI_EXTENDED
+        match_level = "antigen"
+
+    st.divider()
     st.header("Settings")
     mfi_cutoff = st.slider(
         "MFI cutoff for unacceptable antigens",
@@ -492,6 +529,96 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
                     + (", ".join(sorted(ua)) or "none")
                     + "</b></p>", unsafe_allow_html=True)
 
+    # --- match grade ------------------------------------------------------
+    st.markdown("#### Typing comparison")
+    if not recipient_alleles:
+        st.info("Enter the recipient's HLA typing to compare typings.")
+        score = compare_typing(donor, recipient, match_loci, match_level)
+        haplotypes = None
+    else:
+        score = compare_typing(donor, recipient, match_loci, match_level)
+        haplotypes = assess_haplotypes(score, relationship)
+
+        # Solid organ is reported as a mismatch count (ABDR 0-6); HSCT as an
+        # allele match grade (x/10) with both directions. Showing one
+        # convention per setting keeps the headline number unambiguous.
+        if transplant == "hsct":
+            grade_col, hvg_col, gvh_col = st.columns(3)
+            grade_col.markdown(
+                f'<p class="factline">Allele match grade<br>'
+                f'<b style="font-size:1.9rem">{score.label}</b></p>',
+                unsafe_allow_html=True)
+            gvh_col.markdown(
+                '<p class="factline">Graft-versus-host<br>'
+                f'<b style="font-size:1.9rem">{score.gvh_mismatches}</b> '
+                '<span class="hint">mismatch — GVHD direction</span></p>',
+                unsafe_allow_html=True)
+            hvg_col.markdown(
+                '<p class="factline">Host-versus-graft<br>'
+                f'<b style="font-size:1.9rem">{score.hvg_mismatches}</b> '
+                '<span class="hint">mismatch — graft failure direction</span></p>',
+                unsafe_allow_html=True)
+        else:
+            mm_col, shared_col = st.columns(2)
+            mm_col.markdown(
+                '<p class="factline">Antigen mismatches<br>'
+                f'<b style="font-size:1.9rem">{score.hvg_mismatches}'
+                f'<span style="font-size:1.1rem">/{2 * len(score.scored)}</span></b> '
+                '<span class="hint">donor antigens the recipient lacks</span></p>',
+                unsafe_allow_html=True)
+            shared_col.markdown(
+                '<p class="factline">Shared antigens<br>'
+                f'<b style="font-size:1.9rem">{score.matched}'
+                f'<span style="font-size:1.1rem">/{score.total}</span></b></p>',
+                unsafe_allow_html=True)
+
+        st.dataframe([
+            {
+                "Locus": c.gene,
+                "Recipient": " / ".join(c.recipient) or "—",
+                "Donor": " / ".join(c.donor) or "—",
+                "Shared": " / ".join(c.shared) or "—",
+                "HvG (donor-only)": ", ".join(c.hvg) or "—",
+                "GvH (recipient-only)": ", ".join(c.gvh) or "—",
+                "Direction": c.direction,
+            }
+            for c in score.comparisons
+        ], width="stretch", hide_index=True)
+
+        if score.unidirectional:
+            st.warning(
+                "Unidirectional mismatch at "
+                + ", ".join(f"{c.gene} ({c.direction})"
+                            for c in score.unidirectional)
+                + " — one party is homozygous there, so the mismatch exists in "
+                  "one direction only. A single mismatch count hides this.")
+
+        # --- haplotype sharing -------------------------------------------
+        if relationship != "unrelated" and haplotypes:
+            st.markdown("#### Haplotype sharing")
+            shared_label = {2: "Two shared haplotypes (HLA-identical)",
+                            1: "One shared haplotype (haploidentical)",
+                            0: "No fully shared haplotype"}.get(
+                                haplotypes.haplotypes_shared, "Unclear")
+            st.markdown(
+                f'<p class="factline"><b>{shared_label}</b><br>'
+                f'<span class="hint">{haplotypes.summary}</span></p>',
+                unsafe_allow_html=True)
+            st.dataframe([
+                {
+                    "Locus": c.gene,
+                    "Shared alleles": c.matched,
+                    "Haplotype pattern": {2: "both", 1: "one", 0: "none"}[c.matched],
+                    "Recipient": " / ".join(c.recipient) or "—",
+                    "Donor": " / ".join(c.donor) or "—",
+                }
+                for c in score.scored
+            ], width="stretch", hide_index=True)
+            if haplotypes.consistent is False:
+                st.error(haplotypes.notes[0])
+            for note in haplotypes.notes[1 if haplotypes.consistent is False else 0:]:
+                st.caption(note)
+
     if result.hits:
         st.markdown("#### Donor-specific antibodies (DSA)")
         st.dataframe([
@@ -512,6 +639,7 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
 
     # --- eplet mismatch (HLAMatchmaker principle) -------------------------
     st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker-style)")
+    em = None
     if not recipient_alleles:
         st.info("Enter the recipient's HLA typing above to compare eplets.")
     else:
@@ -535,3 +663,9 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
             'Eplet tables and risk cut-offs here are illustrative teaching '
             'data, not the HLA Eplet Registry; real use requires registry data '
             'and locally validated thresholds.</p>', unsafe_allow_html=True)
+
+    # --- interpretation ---------------------------------------------------
+    st.markdown("#### Interpretation")
+    for line in interpret(result, score, transplant, relationship,
+                          haplotypes, em):
+        st.markdown(f'<p class="factline">• {line}</p>', unsafe_allow_html=True)

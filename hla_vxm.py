@@ -139,6 +139,7 @@ EPLET_HIGH_RISK_THRESHOLD: dict[str, int] = {
 _GENE_TO_LOCUS: dict[str, str] = {
     "A": "A", "B": "B", "C": "C",
     "DRB1": "DR", "DQB1": "DQ", "DQA1": "DQ",
+    "DPB1": "DP", "DPA1": "DP",
 }
 _CLASS_I_LOCI = {"A", "B", "C"}
 LOCUS_ORDER = ["A", "B", "C", "DR", "DQ"]
@@ -382,6 +383,344 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
         loci.append(LocusEpletResult(locus, antigen_mm, mismatched, risk))
 
     return EpletMismatchResult(donor.record_id, recipient.record_id, loci, unmapped)
+
+
+# ---------------------------------------------------------------------------
+# 3c. Donor/recipient typing comparison (match grade, direction, haplotypes)
+# ---------------------------------------------------------------------------
+#
+# Solid organ and haematopoietic cell transplant ask different questions of
+# the same two typings:
+#
+#   SOLID ORGAN  - one direction only. The recipient's immune system meets the
+#                  graft (host-versus-graft). Counted as antigen mismatches,
+#                  classically 0-6 over A, B and DR.
+#   HSCT         - both directions. The graft contains a donor immune system,
+#                  so recipient alleles foreign to the DONOR (graft-versus-host)
+#                  drive GVHD, while donor alleles foreign to the RECIPIENT
+#                  drive rejection / graft failure. Counted allele-level as
+#                  8/8, 10/10 or 12/12.
+#
+# Those two directions are not symmetric. With a homozygous party a mismatch
+# exists in one direction only — the classic unidirectional mismatch that a
+# single "mismatch count" hides.
+
+SOT_LOCI = ("A", "B", "DRB1")
+SOT_LOCI_EXTENDED = ("A", "B", "C", "DRB1", "DQB1")
+HSCT_LOCI_8 = ("A", "B", "C", "DRB1")
+HSCT_LOCI_10 = HSCT_LOCI_8 + ("DQB1",)
+HSCT_LOCI_12 = HSCT_LOCI_10 + ("DPB1",)
+
+# How many haplotypes a relationship is expected to share, for a consistency
+# check. A parent and child share exactly one by descent; siblings may share
+# 0, 1 or 2. None means "no fixed expectation".
+RELATIONSHIP_EXPECTATION: dict[str, tuple[int, ...] | None] = {
+    "unrelated": None,
+    "sibling": (0, 1, 2),
+    "parent": (1,),
+    "child": (1,),
+    "identical twin": (2,),
+    "other relative": None,
+}
+
+
+@dataclass
+class LocusComparison:
+    gene: str                      # "A", "DRB1", ...
+    recipient: list[str]
+    donor: list[str]
+    shared: list[str]
+    hvg: list[str]                 # donor alleles the recipient lacks
+    gvh: list[str]                 # recipient alleles the donor lacks
+    typed: bool = True
+
+    @property
+    def matched(self) -> int:
+        return len(self.shared)
+
+    @property
+    def direction(self) -> str:
+        if not self.typed:
+            return "not typed"
+        if not self.hvg and not self.gvh:
+            return "matched"
+        if self.hvg and self.gvh:
+            return "bidirectional"
+        return "HvG only" if self.hvg else "GvH only"
+
+
+@dataclass
+class MatchScore:
+    comparisons: list[LocusComparison] = field(default_factory=list)
+    level: str = "allele"                 # "allele" | "antigen"
+    untyped: list[str] = field(default_factory=list)
+
+    @property
+    def scored(self) -> list[LocusComparison]:
+        return [c for c in self.comparisons if c.typed]
+
+    @property
+    def matched(self) -> int:
+        return sum(c.matched for c in self.scored)
+
+    @property
+    def total(self) -> int:
+        return 2 * len(self.scored)
+
+    @property
+    def hvg_mismatches(self) -> int:
+        return sum(len(c.hvg) for c in self.scored)
+
+    @property
+    def gvh_mismatches(self) -> int:
+        return sum(len(c.gvh) for c in self.scored)
+
+    @property
+    def label(self) -> str:
+        return f"{self.matched}/{self.total}"
+
+    @property
+    def unidirectional(self) -> list[LocusComparison]:
+        return [c for c in self.scored if c.direction in ("HvG only", "GvH only")]
+
+
+@dataclass
+class HaplotypeAssessment:
+    shared_per_gene: dict[str, int] = field(default_factory=dict)
+    haplotypes_shared: int | None = None      # 2, 1, 0, or None if unclear
+    summary: str = ""
+    consistent: bool | None = None            # vs the stated relationship
+    notes: list[str] = field(default_factory=list)
+
+
+def allele_gene(allele: str) -> str | None:
+    """'DRB1*03:01' -> 'DRB1';  'A*02:01' -> 'A'."""
+    name = normalize_allele(allele)
+    gene = name.split("*", 1)[0]
+    return gene if gene in _GENE_TO_LOCUS else None
+
+
+def _alleles_for(alleles: list[str], gene: str, level: str) -> list[str]:
+    """The party's two typings at one gene, as alleles or as antigens.
+
+    A single reported allele is read as homozygous, which is the convention
+    and also what makes unidirectional mismatches come out right.
+    """
+    found = [normalize_allele(a) for a in alleles if allele_gene(a) == gene]
+    if level == "antigen":
+        converted = []
+        for allele in found:
+            antigen = SEROLOGIC_EQUIVALENTS.get(allele)
+            if antigen is not None:
+                converted.append(antigen)
+        found = converted
+    found = list(dict.fromkeys(found))
+    if len(found) == 1:
+        found = found * 2                 # homozygous
+    return found[:2]
+
+
+def compare_typing(donor: Donor,
+                   recipient: Recipient,
+                   genes: tuple[str, ...] = HSCT_LOCI_10,
+                   level: str = "allele") -> MatchScore:
+    """Compare two typings gene by gene, in both directions.
+
+    HvG = donor alleles the recipient does not have (rejection direction).
+    GvH = recipient alleles the donor does not have (GVHD direction).
+    """
+    score = MatchScore(level=level)
+    for gene in genes:
+        recipient_alleles = _alleles_for(recipient.alleles, gene, level)
+        donor_alleles = _alleles_for(donor.alleles, gene, level)
+        if not recipient_alleles or not donor_alleles:
+            score.comparisons.append(
+                LocusComparison(gene, recipient_alleles, donor_alleles,
+                                [], [], [], typed=False))
+            score.untyped.append(gene)
+            continue
+
+        # Matched POSITIONS drive the x/10 grade, so a homozygous party that
+        # covers one of two donor alleles scores 1 of 2 at this gene.
+        remaining = list(recipient_alleles)
+        shared: list[str] = []
+        for allele in donor_alleles:
+            if allele in remaining:
+                remaining.remove(allele)
+                shared.append(allele)
+
+        # DIRECTION is about what each immune system can see, so it compares
+        # distinct alleles. A recipient homozygous for an allele the donor also
+        # carries presents nothing foreign to the donor: GvH is zero, however
+        # many copies sit in the typing.
+        recipient_set, donor_set = set(recipient_alleles), set(donor_alleles)
+        hvg = sorted(donor_set - recipient_set)
+        gvh = sorted(recipient_set - donor_set)
+        score.comparisons.append(
+            LocusComparison(gene, recipient_alleles, donor_alleles,
+                            shared, hvg, gvh))
+    return score
+
+
+def assess_haplotypes(score: MatchScore,
+                      relationship: str = "unrelated") -> HaplotypeAssessment:
+    """Infer how many haplotypes the pair appears to share.
+
+    This is INFERENCE from two genotypes, not phasing. True haplotypes need a
+    family study: segregation through parents and siblings. Two people sharing
+    one allele per locus look haploidentical whether or not those alleles sit
+    on one inherited haplotype.
+    """
+    assessment = HaplotypeAssessment()
+    scored = score.scored
+    if not scored:
+        assessment.summary = "No locus typed in both parties."
+        return assessment
+
+    assessment.shared_per_gene = {c.gene: c.matched for c in scored}
+    counts = list(assessment.shared_per_gene.values())
+
+    if all(n == 2 for n in counts):
+        assessment.haplotypes_shared = 2
+        assessment.summary = ("Genotypically identical across the typed loci — "
+                              "consistent with two shared haplotypes.")
+    elif all(n >= 1 for n in counts):
+        assessment.haplotypes_shared = 1
+        assessment.summary = ("One allele shared at every typed locus — "
+                              "consistent with one shared haplotype "
+                              "(haploidentical).")
+    else:
+        assessment.haplotypes_shared = 0
+        zero = [gene for gene, n in assessment.shared_per_gene.items() if n == 0]
+        assessment.summary = ("No shared allele at " + ", ".join(zero)
+                              + " — no single haplotype is shared across all loci.")
+
+    expectation = RELATIONSHIP_EXPECTATION.get(relationship)
+    if expectation is not None and assessment.haplotypes_shared is not None:
+        assessment.consistent = assessment.haplotypes_shared in expectation
+        if not assessment.consistent:
+            assessment.notes.append(
+                f"Sharing {assessment.haplotypes_shared} haplotype(s) is not "
+                f"expected for a stated {relationship}. Check the relationship, "
+                "the sample identity, and consider recombination.")
+
+    if relationship == "unrelated" and assessment.haplotypes_shared == 2:
+        assessment.notes.append(
+            "An unrelated pair matching at every allele is possible but "
+            "uncommon; confirm sample identity.")
+
+    assessment.notes.append(
+        "Haplotype sharing here is inferred from two genotypes. Confirming it "
+        "requires a family study.")
+    return assessment
+
+
+def interpret(result: CrossmatchResult,
+              score: MatchScore,
+              transplant: str = "solid_organ",
+              relationship: str = "unrelated",
+              haplotypes: HaplotypeAssessment | None = None,
+              eplets: EpletMismatchResult | None = None) -> list[str]:
+    """Plain-language interpretation lines for the report.
+
+    General, well-established principles only. The transplant team decides;
+    nothing here is a clinical recommendation.
+    """
+    lines: list[str] = []
+
+    # --- the crossmatch itself --------------------------------------------
+    if result.result == "POSITIVE":
+        strongest = max(h.mfi for h in result.hits)
+        targets = ", ".join(sorted({h.donor_antigen for h in result.hits}))
+        lines.append(
+            f"Virtual crossmatch POSITIVE against {targets} "
+            f"(strongest MFI {strongest}). Donor-specific antibody is present.")
+        if transplant == "hsct":
+            lines.append(
+                "In HSCT, donor-specific antibody is a recognised risk factor "
+                "for primary graft failure, particularly with haploidentical, "
+                "cord blood and mismatched unrelated grafts. Selecting another "
+                "donor, or desensitisation where none is available, is the "
+                "usual consideration.")
+        else:
+            lines.append(
+                "In solid organ transplant this predicts a positive physical "
+                "crossmatch and carries a risk of hyperacute or early "
+                "antibody-mediated rejection. Confirm by physical crossmatch "
+                "per local policy before any decision.")
+    elif result.unmapped_alleles:
+        lines.append(
+            "Crossmatch INDETERMINATE: part of the donor typing could not be "
+            "converted to serologic antigens, so it was never compared. Treat "
+            "as unresolved, not as compatible.")
+    else:
+        lines.append(
+            "No donor-specific antibody above the cutoff. A virtual crossmatch "
+            "predicts; it does not replace a physical crossmatch where policy "
+            "requires one.")
+
+    # --- match grade -------------------------------------------------------
+    if score.scored:
+        loci = ", ".join(c.gene for c in score.scored)
+        if transplant == "hsct":
+            lines.append(
+                f"Allele-level match grade {score.label} over {loci}. "
+                f"Graft-versus-host direction: {score.gvh_mismatches} mismatch(es); "
+                f"host-versus-graft direction: {score.hvg_mismatches}.")
+            if score.gvh_mismatches:
+                lines.append(
+                    "Mismatch in the graft-versus-host direction is the one "
+                    "associated with acute GVHD risk.")
+            if score.hvg_mismatches:
+                lines.append(
+                    "Mismatch in the host-versus-graft direction is associated "
+                    "with graft rejection and failure.")
+            for comparison in score.unidirectional:
+                other = ("recipient" if comparison.direction == "HvG only"
+                         else "donor")
+                lines.append(
+                    f"{comparison.gene} is mismatched in one direction only "
+                    f"({comparison.direction}), because the {other} is "
+                    "homozygous there. A single mismatch count would hide this.")
+        else:
+            # Solid organ is reported as a mismatch count, not as a match
+            # grade: "2 MM" over A, B, DR, counting donor antigens the
+            # recipient lacks. Quoting both conventions at once reads as a
+            # contradiction, so only the one in use is stated.
+            lines.append(
+                f"{score.hvg_mismatches} of {2 * len(score.scored)} possible "
+                f"antigen mismatch(es) over {loci}, counting donor antigens "
+                "the recipient lacks — the host-versus-graft direction, which "
+                "is the one that matters for a solid organ graft.")
+    if score.untyped:
+        lines.append(
+            "Not typed in both parties, so excluded from the score: "
+            + ", ".join(score.untyped) + ".")
+
+    # --- relationship ------------------------------------------------------
+    if haplotypes and haplotypes.summary:
+        lines.append(haplotypes.summary)
+    if relationship == "unrelated" and transplant == "hsct":
+        lines.append(
+            "Unrelated donor: allele-level matching at A, B, C and DRB1 (8/8) "
+            "is the usual minimum standard, with DQB1 for 10/10. DPB1 is "
+            "frequently mismatched and is assessed for permissiveness rather "
+            "than simple identity.")
+
+    # --- eplet load (solid organ) -----------------------------------------
+    if eplets and transplant == "solid_organ":
+        high = [l.locus for l in eplets.loci if l.risk == "high"]
+        if high:
+            lines.append(
+                "High eplet mismatch load at " + ", ".join(high)
+                + " — associated with de novo DSA formation, independent of "
+                  "the antigen mismatch count.")
+
+    lines.append(
+        "Interpretation support only. Reference tables here are illustrative "
+        "subsets and thresholds are not locally validated; the transplant team "
+        "decides.")
+    return lines
 
 
 # ---------------------------------------------------------------------------

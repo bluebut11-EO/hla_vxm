@@ -36,6 +36,22 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   no eplet data. The `EPLETS` table and `EPLET_HIGH_RISK_THRESHOLD` cut-offs are
   ILLUSTRATIVE teaching data, not the HLA Eplet Registry.
 
+## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
+- SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
+  lacks) matters, reported as an antigen mismatch count (ABDR 0-6).
+- HSCT is bidirectional: GvH (recipient alleles foreign to the DONOR) drives
+  GVHD, HvG drives graft failure. Reported as an allele match grade (8/8,
+  10/10, 12/12).
+- Never quote both conventions for one setting; a mismatch count beside a
+  match grade reads as a contradiction.
+- DIRECTION is computed on distinct alleles, while the x/10 grade counts
+  matched POSITIONS. That difference is what makes a unidirectional mismatch
+  (one party homozygous) come out right; collapsing them reports a phantom
+  GvH mismatch.
+- A single reported allele at a gene is read as homozygous.
+- `assess_haplotypes` INFERS sharing from two genotypes. It is not phasing —
+  real haplotypes need a family study, and the UI says so.
+
 ## File import (`parse_antibody_table`, `extract_alleles`)
 - Vendor exports disagree on column names, so there is no per-vendor parser.
   Two passes instead: a HEADER pass (synonym lists in `SPECIFICITY_HEADERS` /
