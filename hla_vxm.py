@@ -488,12 +488,55 @@ def sniff_rows(text: str) -> list[list[str]]:
     return [list(row) for row in csv.reader(io.StringIO(text), delimiter=delimiter)]
 
 
+def rows_from_positions(words: list[tuple[float, float, float, str]],
+                        line_tolerance: float = 3.0,
+                        column_gap: float = 7.0) -> list[list[str]]:
+    """Positioned words -> table rows.
+
+    A PDF has no table; it has text at coordinates. Words sharing a baseline
+    form a row, and a horizontal gap wider than `column_gap` starts a new cell.
+    Kept free of any PDF library so it stays testable on plain tuples.
+
+    Each word is (x0, x1, top, text).
+    """
+    rows: list[list[str]] = []
+    for _, group in sorted(_group_by_line(words, line_tolerance).items()):
+        group.sort(key=lambda w: w[0])
+        cells: list[str] = []
+        previous_end: float | None = None
+        for x0, x1, _, text in group:
+            if previous_end is not None and x0 - previous_end <= column_gap:
+                cells[-1] = f"{cells[-1]} {text}"
+            else:
+                cells.append(text)
+            previous_end = x1
+        if any(cell.strip() for cell in cells):
+            rows.append(cells)
+    return rows
+
+
+def _group_by_line(words: list[tuple[float, float, float, str]],
+                   tolerance: float) -> dict[float, list[tuple[float, float, float, str]]]:
+    lines: dict[float, list[tuple[float, float, float, str]]] = {}
+    for word in sorted(words, key=lambda w: w[2]):
+        top = word[2]
+        key = next((k for k in lines if abs(k - top) <= tolerance), top)
+        lines.setdefault(key, []).append(word)
+    return lines
+
+
 def _header_index(cells: list[str], synonyms: tuple[str, ...]) -> int | None:
-    """Column whose header equals a synonym, else one that contains it."""
-    for index, cell in enumerate(cells):
-        if cell in synonyms:
-            return index
+    """Column matching a synonym, scanning SYNONYMS in priority order.
+
+    Priority is by synonym, not by column position: a report with columns
+    "Bead | Specificity | MFI" must resolve to Specificity, even though the
+    weaker synonym "bead" sits in an earlier column.
+    """
     for synonym in synonyms:                  # ordered: most specific first
+        for index, cell in enumerate(cells):
+            if cell == synonym:
+                return index
+    for synonym in synonyms:
         for index, cell in enumerate(cells):
             if synonym in cell:
                 return index
@@ -533,17 +576,31 @@ def parse_antibody_table(rows: list[list[str]],
         mfi_col = _header_index(cells, MFI_HEADERS)
         if spec_col is None or mfi_col is None or spec_col == mfi_col:
             continue
+
+        data = rows[index + 1:]
+        # A header can still be read wrong (a "Bead" column of numbers looks
+        # like a column of anything). Confirm the column actually holds
+        # specificities before trusting it; otherwise fall through to the scan.
+        sample = [_cell(r[spec_col]) for r in data[:12] if spec_col < len(r)]
+        sample = [c for c in sample if c]
+        if sample and not any(SPEC_CELL_RE.match(c) for c in sample):
+            break
+
         report.method = "header"
         report.columns = (_cell(row[spec_col]), _cell(row[mfi_col]))
-        for offset, data_row in enumerate(rows[index + 1:], start=index + 2):
+        for offset, data_row in enumerate(data, start=index + 2):
             cells = [_cell(c) for c in data_row]
             if not any(cells):
                 continue
             raw = " | ".join(c for c in cells if c)
             spec = cells[spec_col] if spec_col < len(cells) else ""
             mfi = cells[mfi_col] if mfi_col < len(cells) else ""
-            if not spec:
-                report.skipped.append(SkippedRow(offset, raw, "specificity 칸이 비어 있음"))
+            if not spec or not SPEC_CELL_RE.match(spec):
+                # Prose around the table (titles, "Reviewed by: ...") is not a
+                # failed row; only flag it when it carries a number we ignored.
+                if parse_mfi(mfi) is not None:
+                    report.skipped.append(
+                        SkippedRow(offset, raw, f"특이도로 보이지 않음: {spec!r}"))
                 continue
             consider(spec, mfi, offset, raw)
         return report
@@ -599,6 +656,38 @@ def parse_antibody_table(rows: list[list[str]],
     if not report.antibodies and not report.skipped:
         report.method = "none"
     return report
+
+
+def to_serologic(specificity: str) -> str | None:
+    """Allele -> its serologic equivalent; a serologic name passes through.
+
+    None means "cannot be compared to a donor antigen". Callers must surface
+    that: an allele silently left in an unacceptable-antigen list matches
+    nothing, which reads as a negative crossmatch.
+    """
+    spec = specificity.strip()
+    if not spec:
+        return None
+    if "*" not in spec:
+        return normalize_specificity(spec)
+    return SEROLOGIC_EQUIVALENTS.get(normalize_allele(spec))
+
+
+def antibodies_for_crossmatch(
+        imported: "AntibodyImport") -> tuple[list[AntibodyResult], list[str]]:
+    """Imported rows -> (serologic antibodies, specificities left unconverted)."""
+    strongest: dict[str, int] = {}
+    unconverted: list[str] = []
+    for item in imported.antibodies:
+        serologic = to_serologic(item.specificity)
+        if serologic is None:
+            if item.specificity not in unconverted:
+                unconverted.append(item.specificity)
+            continue
+        strongest[serologic] = max(strongest.get(serologic, 0), item.mfi)
+    antibodies = [AntibodyResult(name, mfi) for name, mfi
+                  in sorted(strongest.items(), key=lambda kv: -kv[1])]
+    return antibodies, unconverted
 
 
 def extract_alleles(rows: list[list[str]]) -> list[str]:
@@ -928,15 +1017,11 @@ def beads_to_antibodies(results: list[BeadResult],
         if number is None or number < cutoff:
             continue
 
-        specificity = bead.specificity
-        if "*" in specificity:                       # allele -> serologic
-            serologic = SEROLOGIC_EQUIVALENTS.get(normalize_allele(specificity))
-            if serologic is None:
-                if specificity not in call.unconverted:
-                    call.unconverted.append(specificity)
-                continue
-            specificity = serologic
-        name = normalize_specificity(specificity)
+        name = to_serologic(bead.specificity)
+        if name is None:
+            if bead.specificity not in call.unconverted:
+                call.unconverted.append(bead.specificity)
+            continue
         strongest[name] = max(strongest.get(name, 0), int(round(number)))
 
     call.antibodies = [AntibodyResult(name, mfi)

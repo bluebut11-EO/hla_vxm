@@ -26,7 +26,9 @@ from hla_vxm import (
     load_antibodies_from_csv,
     parse_antibody_table,
     extract_alleles,
+    antibodies_for_crossmatch,
     sniff_rows,
+    rows_from_positions,
     parse_xponent_csv,
     parse_bead_map,
     normalize_well,
@@ -62,10 +64,46 @@ with st.sidebar:
 # anyone wants to retype. Uploads are parsed in memory and never written to
 # disk, and nothing is applied until it has been shown in the review table.
 
+def pdf_rows(data: bytes) -> list[list[str]]:
+    """PDF -> rows, preferring a ruled table and falling back to word positions.
+
+    LIS reports are often laid out with spacing rather than ruled tables, so
+    extract_tables() alone returns nothing on them. The two strategies are used
+    per page, never both, so a bead does not get counted twice.
+    """
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise ValueError("PDF를 읽으려면 pdfplumber가 필요합니다 "
+                         "(pip install pdfplumber).") from exc
+
+    rows: list[list[str]] = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            tables = page.extract_tables()
+            if tables:
+                for table in tables:
+                    for row in table:
+                        rows.append([(cell or "").replace("\n", " ") for cell in row])
+                continue
+            words = [(w["x0"], w["x1"], w["top"], w["text"])
+                     for w in page.extract_words()]
+            rows.extend(rows_from_positions(words))
+
+    if not any(cell.strip() for row in rows for cell in row):
+        raise ValueError(
+            "이 PDF에는 텍스트 레이어가 없습니다 (스캔 이미지로 보입니다). "
+            "OCR이 필요하며, OCR 결과는 오인식 위험이 있어 반드시 눈으로 "
+            "확인해야 합니다.")
+    return rows
+
+
 def read_rows(upload):
     """Uploaded file -> rows. Raises ValueError with a readable message."""
     name = upload.name.lower()
     data = upload.getvalue()
+    if name.endswith(".pdf"):
+        return pdf_rows(data)
     if name.endswith((".xlsx", ".xlsm")):
         try:
             import openpyxl
@@ -109,7 +147,7 @@ for key, default in (("donor_text", DEFAULT_DONOR),
                      ("recipient_text", DEFAULT_RECIPIENT)):
     st.session_state.setdefault(key, default)
 
-with st.expander("📂 파일에서 가져오기 (Luminex CSV / Excel / 타이핑 export)"):
+with st.expander("📂 파일에서 가져오기 (CSV / Excel / PDF)"):
     st.caption("업로드한 파일은 메모리에서만 처리되고 저장되지 않습니다. "
                "환자 식별정보는 추출하지 않습니다. 실제 환자 파일 대신 "
                "비식별 데이터를 사용하세요.")
@@ -120,7 +158,8 @@ with st.expander("📂 파일에서 가져오기 (Luminex CSV / Excel / 타이�
     up_left, up_right = st.columns(2)
 
     with up_left:
-        ab_file = st.file_uploader("항체 결과 (Luminex SAB)", type=["csv", "tsv", "txt", "xlsx"],
+        ab_file = st.file_uploader("항체 결과 (Luminex SAB / LIS report)",
+                                   type=["csv", "tsv", "txt", "xlsx", "pdf"],
                                    key="ab_file")
 
         def parse_antibodies(rows):
@@ -147,13 +186,22 @@ with st.expander("📂 파일에서 가져오기 (Luminex CSV / Excel / 타이�
                         st.dataframe([{"행": s.source_row, "이유": s.reason, "내용": s.content}
                                       for s in report.skipped],
                                      use_container_width=True, hide_index=True)
-                if report.antibodies and st.button("↓ 항체 입력란에 넣기", key="apply_ab"):
+                converted, unconverted = antibodies_for_crossmatch(report)
+                if unconverted:
+                    st.warning(
+                        "혈청형 등가를 찾지 못해 교차시험에 쓸 수 없는 특이도: "
+                        + ", ".join(unconverted)
+                        + " — 이대로 두면 공여자 항원과 매칭되지 않아 음성으로 "
+                          "읽히므로 제외했습니다.")
+                if converted and st.button("↓ 항체 입력란에 넣기 (혈청형 변환)",
+                                           key="apply_ab"):
                     st.session_state["antibody_text"] = "\n".join(
-                        f"{a.specificity},{a.mfi}" for a in report.antibodies)
+                        f"{a.specificity},{a.mfi}" for a in converted)
                     st.rerun()
 
     with up_right:
-        ty_file = st.file_uploader("HLA 타이핑 (공여자/수혜자)", type=["csv", "tsv", "txt", "xlsx"],
+        ty_file = st.file_uploader("HLA 타이핑 (공여자/수혜자)",
+                                   type=["csv", "tsv", "txt", "xlsx", "pdf"],
                                    key="ty_file")
 
         def parse_typing(rows):
