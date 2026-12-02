@@ -41,6 +41,9 @@ from hla_vxm import (
     HSCT_LOCI_10,
     HSCT_LOCI_12,
     DEFAULT_MFI_CUTOFF,
+    SerologyUnavailable,
+    use_builtin_serology,
+    use_imgt_serology,
 )
 
 st.set_page_config(page_title="HLA Virtual Crossmatch", page_icon="🧬",
@@ -145,6 +148,21 @@ with st.sidebar:
         min_value=500, max_value=15000, value=DEFAULT_MFI_CUTOFF, step=500,
         help="Antibody specificities at or above this MFI define the "
              "recipient's unacceptable antigens.")
+    serology_choice = st.radio(
+        "Serology source", ["imgt", "builtin"],
+        format_func=lambda k: {"imgt": "IPD-IMGT/HLA (hla-sero)",
+                               "builtin": "Built-in demo table"}[k],
+        help="IPD-IMGT/HLA reads every allele from the installed WMDA release "
+             "via hla-serologic-converter. The built-in table is a small "
+             "illustrative subset that needs nothing installed.")
+    if serology_choice == "imgt":
+        try:
+            st.caption(f"Using {use_imgt_serology()}")
+        except SerologyUnavailable as exc:
+            st.warning(f"{exc}. Falling back to the built-in table.")
+            use_builtin_serology()
+    else:
+        use_builtin_serology()
     import_positives_only = st.checkbox(
         "Import positives only", value=True,
         help="Uncheck to import every bead and filter them on screen. "
@@ -636,6 +654,9 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
     if result.unmapped_alleles:
         st.warning("Unmapped alleles (indeterminate): "
                    + ", ".join(result.unmapped_alleles))
+    for note in result.serology_notes:
+        st.info(note)
+    st.caption(f"Serology source: {result.serology_source}")
 
     # --- eplet mismatch (HLAMatchmaker principle) -------------------------
     st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker-style)")

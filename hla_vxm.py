@@ -31,9 +31,11 @@ serologic UA list a transplant team actually decides on.
 IMPORTANT
 ---------
 All data here is SYNTHETIC and de-identified — no PHI. The equivalence
-table below is a small illustrative subset. A production system would load
-the official UNOS antigen-equivalency tables and the IMGT/HLA WHO
-dictionary, and read typing/antibody data from the lab's LIS.
+table below is a small illustrative subset. use_imgt_serology() swaps it for
+the current IPD-IMGT/HLA WMDA release via the companion project
+hla-serologic-converter (section 1b). A production system would also apply
+the official UNOS antigen-equivalency tables and read typing/antibody data
+from the lab's LIS.
 
 Author: EunSang  |  Portfolio demonstration
 """
@@ -146,6 +148,150 @@ LOCUS_ORDER = ["A", "B", "C", "DR", "DQ"]
 
 
 # ---------------------------------------------------------------------------
+# 1b. Serology source: built-in table, or live IPD-IMGT/HLA via hla-sero
+# ---------------------------------------------------------------------------
+#
+# Every allele -> antigen lookup in this module goes through
+# allele_to_serology(), so the source can be swapped in one place.
+#
+#   built-in   SEROLOGIC_EQUIVALENTS / SPLIT_TO_BROAD above. Small, offline,
+#              always available. The default, so importing this module never
+#              touches the network or the disk.
+#   IMGT/HLA   the companion project hla-serologic-converter (`hla_sero`),
+#              which reads the WMDA files of an installed IPD-IMGT/HLA release
+#              (rel_dna_ser / rel_ser_ser). Covers every allele, 1-4 fields,
+#              G/P groups. Switch on with use_imgt_serology().
+#
+# hla-sero reports a status per allele; the vXM reads it conservatively:
+#   mapped     -> antigen used
+#   assumed    -> antigen used, but listed as a note (WMDA only inferred it)
+#   null       -> not expressed: no antigen, listed as a note
+#   ambiguous / not-found / unsupported / no-equivalent / unparseable
+#              -> no antigen, the allele is INDETERMINATE (never a silent pass)
+# DQA1, DPA1 and DPB1 have no classical serologic antigens, so they stay
+# indeterminate with either source.
+
+# Genes whose serologic labels hla-sero prints only for readability.
+_NO_CLASSICAL_SEROLOGY = {"DQA1", "DPA1", "DPB1"}
+
+
+@dataclass(frozen=True)
+class SerologyCall:
+    """One allele's serologic reading, from whichever source is active."""
+    allele: str
+    antigen: str | None            # None -> no antigen (see status)
+    broad: str | None = None       # broad parent when the antigen is a split
+    status: str = "mapped"         # "mapped" | "assumed" | "null" | "unmapped"
+    note: str = ""
+
+
+class SerologyUnavailable(RuntimeError):
+    """hla-sero is not installed, or no IPD-IMGT/HLA release is on disk."""
+
+
+class BuiltinSerology:
+    """The illustrative tables at the top of this module."""
+    name = "built-in illustrative table"
+
+    def call(self, allele: str) -> SerologyCall:
+        antigen = SEROLOGIC_EQUIVALENTS.get(allele)
+        if antigen is None:
+            return SerologyCall(allele, None, status="unmapped",
+                                note="not in the built-in table")
+        return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen))
+
+
+class ImgtSerology:
+    """IPD-IMGT/HLA WMDA data, through hla_sero.engine.convert()."""
+
+    def __init__(self, db) -> None:
+        from hla_sero import engine          # optional dependency, imported lazily
+        self._convert = engine.convert
+        self._db = db
+        self._cache: dict[str, SerologyCall] = {}
+        self.version = db.version
+        self.name = f"IPD-IMGT/HLA {db.version} (hla-sero)"
+
+    def call(self, allele: str) -> SerologyCall:
+        if allele not in self._cache:
+            self._cache[allele] = self._read(allele)
+        return self._cache[allele]
+
+    def _read(self, allele: str) -> SerologyCall:
+        gene = allele.split("*", 1)[0]
+        if gene in _NO_CLASSICAL_SEROLOGY:
+            return SerologyCall(allele, None, status="unmapped",
+                                note=f"{gene} has no classical serologic antigen")
+        r = self._convert(self._db, allele)
+        if r.status in ("mapped", "assumed"):
+            broad = r.broad if r.broad and r.broad != r.equivalent else None
+            note = "WMDA 'assumed' serology" if r.status == "assumed" else ""
+            return SerologyCall(allele, r.equivalent, broad, r.status, note)
+        if r.status == "null":
+            return SerologyCall(allele, None, status="null",
+                                note="null allele, not expressed")
+        reason = r.status + (f": {r.note}" if r.note else "")
+        return SerologyCall(allele, None, status="unmapped", note=reason)
+
+
+_serology: BuiltinSerology | ImgtSerology = BuiltinSerology()
+_imgt_loaded: dict[str, ImgtSerology] = {}      # folder or release -> backend
+
+
+def serology_source() -> str:
+    """Human-readable name of the active serology source."""
+    return _serology.name
+
+
+def use_builtin_serology() -> str:
+    """Switch back to the built-in illustrative table."""
+    global _serology
+    _serology = BuiltinSerology()
+    return _serology.name
+
+
+def use_imgt_serology(release: str | None = None, *,
+                      folder: str | None = None,
+                      update: bool = False) -> str:
+    """Switch to IPD-IMGT/HLA serology from hla-serologic-converter.
+
+    release  a specific installed release (e.g. "3.66.0"); default = current.
+    folder   a folder holding the four WMDA files (tests, offline copies).
+    update   let hla-sero check GitHub for a newer release first. Off by
+             default: a crossmatch should not depend on the network.
+
+    Raises SerologyUnavailable with a fix-it message when hla-sero is missing
+    or no release is installed. The loaded release is cached, so calling this
+    again (e.g. on every Streamlit rerun) is cheap.
+    """
+    global _serology
+    try:
+        from hla_sero import imgt, wmda
+    except ImportError as exc:
+        raise SerologyUnavailable(
+            "hla-serologic-converter is not installed "
+            "(pip install -r requirements.txt)") from exc
+
+    key = f"folder:{folder}" if folder else f"release:{release}"
+    if update or key not in _imgt_loaded:
+        try:
+            db = (wmda.load(folder) if folder else
+                  imgt.load_database(release, update=update, log=lambda *_: None))
+        except (imgt.UpdateError, OSError) as exc:
+            raise SerologyUnavailable(
+                f"no IPD-IMGT/HLA release available ({exc}). "
+                "Run: hla-sero update") from exc
+        _imgt_loaded[key] = ImgtSerology(db)
+    _serology = _imgt_loaded[key]
+    return _serology.name
+
+
+def allele_to_serology(allele: str) -> SerologyCall:
+    """Serologic reading of one allele from the active source."""
+    return _serology.call(normalize_allele(allele))
+
+
+# ---------------------------------------------------------------------------
 # 2. Data model
 # ---------------------------------------------------------------------------
 
@@ -205,6 +351,9 @@ class CrossmatchResult:
     hits: list[CrossmatchHit]
     donor_antigens: list[str]
     unmapped_alleles: list[str]
+    # Read-but-not-blocking findings: assumed serology, null alleles.
+    serology_notes: list[str] = field(default_factory=list)
+    serology_source: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +382,11 @@ def normalize_specificity(spec: str) -> str:
     Names not in the reference tables are returned uppercased.
     """
     s = spec.strip()
-    return _KNOWN_ANTIGENS.get(s.upper(), s.upper())
+    upper = s.upper()
+    if upper in _KNOWN_ANTIGENS:
+        return _KNOWN_ANTIGENS[upper]
+    # Keep the "Cw" spelling both sources use for HLA-C (cw10 -> Cw10, not CW10).
+    return "Cw" + upper[2:] if upper.startswith("CW") else upper
 
 
 def alleles_to_antigens(alleles: list[str]) -> tuple[list[str], list[str]]:
@@ -241,17 +394,18 @@ def alleles_to_antigens(alleles: list[str]) -> tuple[list[str], list[str]]:
 
     Returns (antigens, unmapped_alleles). Unmapped alleles are surfaced
     rather than dropped — in a vXM an unconvertible donor type is an
-    *indeterminate*, not a silent pass.
+    *indeterminate*, not a silent pass. A null allele is neither: it is not
+    expressed, so it contributes no antigen (virtual_crossmatch notes it).
     """
     antigens: list[str] = []
     unmapped: list[str] = []
     for raw in alleles:
-        allele = normalize_allele(raw)
-        antigen = SEROLOGIC_EQUIVALENTS.get(allele)
-        if antigen is None:
-            unmapped.append(allele)
-        elif antigen not in antigens:
-            antigens.append(antigen)
+        call = allele_to_serology(raw)
+        if call.antigen is not None:
+            if call.antigen not in antigens:
+                antigens.append(call.antigen)
+        elif call.status != "null":
+            unmapped.append(call.allele)
     return antigens, unmapped
 
 
@@ -276,7 +430,20 @@ def virtual_crossmatch(donor: Donor,
       * its broad parent is in the UA list (broad-reactive antibody).
     A split-specific antibody does NOT flag a sibling split.
     """
-    donor_antigens, unmapped = alleles_to_antigens(donor.alleles)
+    donor_antigens: list[str] = []
+    broad_of: dict[str, str | None] = {}
+    unmapped: list[str] = []
+    notes: list[str] = []
+    for raw in donor.alleles:
+        call = allele_to_serology(raw)
+        if call.antigen is None and call.status != "null":
+            unmapped.append(call.allele)
+            continue
+        if call.note:
+            notes.append(f"{call.allele}: {call.note}")
+        if call.antigen is not None and call.antigen not in broad_of:
+            donor_antigens.append(call.antigen)
+            broad_of[call.antigen] = call.broad
     ua = unacceptable_antigens(recipient, mfi_cutoff)
 
     hits: list[CrossmatchHit] = []
@@ -284,7 +451,7 @@ def virtual_crossmatch(donor: Donor,
         if antigen in ua:
             hits.append(CrossmatchHit(antigen, antigen, ua[antigen], "direct"))
             continue
-        broad = SPLIT_TO_BROAD.get(antigen)
+        broad = broad_of[antigen]
         if broad and broad in ua:
             hits.append(CrossmatchHit(antigen, broad, ua[broad], "broad/split"))
 
@@ -296,6 +463,8 @@ def virtual_crossmatch(donor: Donor,
         hits=hits,
         donor_antigens=donor_antigens,
         unmapped_alleles=unmapped,
+        serology_notes=notes,
+        serology_source=serology_source(),
     )
 
 
@@ -353,8 +522,9 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
             self_eplets[_hla_class(locus)] |= EPLETS[a]
         else:
             recip_unmapped_class.add(_hla_class(locus))
-        if a in SEROLOGIC_EQUIVALENTS:
-            recip_antigens.add(SEROLOGIC_EQUIVALENTS[a])
+        antigen = allele_to_serology(a).antigen
+        if antigen is not None:
+            recip_antigens.add(antigen)
 
     # Group donor alleles by locus (dict.fromkeys dedupes homozygous typings).
     by_locus: dict[str, list[str]] = {}
@@ -368,8 +538,7 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
         alleles = by_locus[locus]
         cls = _hla_class(locus)
 
-        donor_antigens = {SEROLOGIC_EQUIVALENTS[a] for a in alleles
-                          if a in SEROLOGIC_EQUIVALENTS}
+        donor_antigens = {allele_to_serology(a).antigen for a in alleles} - {None}
         antigen_mm = len(donor_antigens - recip_antigens)
 
         donor_eplets: set[str] = set()
@@ -510,7 +679,7 @@ def _alleles_for(alleles: list[str], gene: str, level: str) -> list[str]:
     if level == "antigen":
         converted = []
         for allele in found:
-            antigen = SEROLOGIC_EQUIVALENTS.get(allele)
+            antigen = allele_to_serology(allele).antigen
             if antigen is not None:
                 converted.append(antigen)
         found = converted
@@ -1009,7 +1178,7 @@ def to_serologic(specificity: str) -> str | None:
         return None
     if "*" not in spec:
         return normalize_specificity(spec)
-    return SEROLOGIC_EQUIVALENTS.get(normalize_allele(spec))
+    return allele_to_serology(spec).antigen
 
 
 def antibodies_for_crossmatch(
@@ -1397,6 +1566,7 @@ def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:
            line,
            f" Donor serologic type : {', '.join(res.donor_antigens)}",
            f" MFI cutoff for UA    : {mfi_cutoff}",
+           f" Serology source      : {res.serology_source}",
            f" RESULT               : {res.result}"]
     if res.hits:
         out.append(" Donor-specific antibodies (DSA) detected:")
@@ -1407,6 +1577,8 @@ def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:
         out.append(" No donor-specific antibodies above cutoff.")
     if res.unmapped_alleles:
         out.append(f" ! Unmapped alleles (indeterminate): {', '.join(res.unmapped_alleles)}")
+    for note in res.serology_notes:
+        out.append(f" ! {note}")
     out.append(line)
     return "\n".join(out)
 
