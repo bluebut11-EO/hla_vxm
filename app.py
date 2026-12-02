@@ -113,6 +113,17 @@ st.markdown(
     unsafe_allow_html=True)
 
 # --- settings -------------------------------------------------------------
+@st.cache_resource(show_spinner="Downloading the IPD-IMGT/HLA release "
+                                "(first run only)...")
+def install_imgt_release() -> str:
+    """Fetch the latest IPD-IMGT/HLA release once per server process.
+
+    Only called when no release is installed. A failure raises and is not
+    cached, so a later rerun tries again.
+    """
+    return use_imgt_serology(update=True)
+
+
 with st.sidebar:
     st.header("Transplant setting")
     transplant = st.radio(
@@ -158,9 +169,14 @@ with st.sidebar:
     if serology_choice == "imgt":
         try:
             st.caption(f"Using {use_imgt_serology()}")
-        except SerologyUnavailable as exc:
-            st.warning(f"{exc}. Falling back to the built-in table.")
-            use_builtin_serology()
+        except SerologyUnavailable:
+            # No release on disk yet - typical on a fresh cloud deployment,
+            # where nobody can run `hla-sero update`. Download once.
+            try:
+                st.caption(f"Using {install_imgt_release()}")
+            except SerologyUnavailable as exc:
+                st.warning(f"{exc}. Falling back to the built-in table.")
+                use_builtin_serology()
     else:
         use_builtin_serology()
     import_positives_only = st.checkbox(
