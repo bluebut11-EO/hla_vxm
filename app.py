@@ -10,6 +10,7 @@ is imported below — that separation (engine vs. UI) is exactly what reviewers
 like to see. Synthetic data only; no PHI.
 """
 
+import html
 import io
 
 import streamlit as st
@@ -24,6 +25,14 @@ from hla_vxm import (
     parse_antibody_table,
     antibodies_for_crossmatch,
     extract_alleles,
+    read_typing_pdf,
+    parse_typing_report,
+    group_typing,
+    identifiers_found,
+    allele_to_serology,
+    serologic_entry,
+    TypingPage,
+    TYPING_LOCI,
     sniff_rows,
     rows_from_positions,
     parse_xponent_csv,
@@ -92,6 +101,22 @@ st.markdown("""
   .factline { font-size: 1.15rem; margin: .15rem 0; }
   .factline b { font-size: 1.25rem; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  /* HLA typing grid: one row per party, two typings per locus cell */
+  .hla-wrap { overflow-x: auto; margin: .3rem 0 .8rem; }
+  table.hla { border-collapse: collapse; width: 100%; font-size: .92rem;
+              font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  table.hla th, table.hla td { border: 1px solid rgba(128,128,128,.45);
+              padding: .3rem .35rem; text-align: center; vertical-align: top;
+              white-space: nowrap; }
+  table.hla th { font-family: inherit; font-weight: 700; background: rgba(128,128,128,.10); }
+  table.hla td.party { font-family: sans-serif; font-weight: 700; text-align: left;
+              white-space: nowrap; background: rgba(128,128,128,.06); }
+  table.hla td div { line-height: 1.3; padding: 2px 3px; border-radius: 4px; }
+  table.hla td div + div { margin-top: 3px; }
+  table.hla .sero { opacity: .75; font-size: .92em; }
+  table.hla .mm-hvg { background: #b3261e22; outline: 1px solid #b3261e88; }
+  table.hla .mm-gvh { background: #9a670022; outline: 1px solid #9a670088; }
+  table.hla .na { opacity: .45; }
   .hint { font-size: .9rem; opacity: .7; }
   div[data-testid="stDataFrame"] { font-size: 1rem; }
   section[data-testid="stSidebar"] { min-width: 310px; }
@@ -185,8 +210,9 @@ with st.sidebar:
              "Anything filtered out is still listed, never dropped silently.")
     st.divider()
     st.caption("Uploads are parsed in memory and never written to disk. "
-               "Patient identifiers are not extracted. Use de-identified "
-               "files.")
+               "Identifiers you type are used only to check that a file "
+               "belongs to that person; nothing is read out of the file, "
+               "saved, or logged.")
 
 
 # --- file reading ---------------------------------------------------------
@@ -265,6 +291,90 @@ def import_file(upload, state_key: str, parse, signature_key: str):
     return st.session_state.get(state_key)
 
 
+# --- typing table ---------------------------------------------------------
+
+def _antigen(entry: str) -> str | None:
+    return allele_to_serology(entry).antigen
+
+
+def _fields(entry: str) -> list[str]:
+    return entry.partition("*")[2].rstrip("GPNLSCAQ").split(":")
+
+
+def same_typing(a: str, b: str, level: str) -> bool | None:
+    """Do two typings at one locus match? None = cannot be compared.
+
+    Molecular typings are compared at the lower resolution of the two (at most
+    2 fields), so UNet's 1-field DQA1*05 matches DQA1*05:01:01. At the antigen
+    level (solid organ) the serologic equivalents decide where both exist.
+    """
+    molecular = "*" in a and "*" in b
+    if level == "antigen" or not molecular:
+        sa, sb = _antigen(a), _antigen(b)
+        if sa and sb:
+            return sa == sb
+    if molecular:
+        n = min(len(_fields(a)), len(_fields(b)), 2)
+        return _fields(a)[:n] == _fields(b)[:n]
+    return None
+
+
+def typing_table(parties: list[tuple[str, list[str]]], mode: str,
+                 level: str | None = None, both_directions: bool = False) -> str:
+    """HTML grid: one row per party, one column per locus, two typings per cell.
+
+    mode: "brackets" -> *02:01:01 (A2);  "allele" -> alleles only;
+          "serology" -> antigens only.
+    level: compare the first two parties ("antigen" or "allele") and shade
+           donor typings the recipient lacks (HvG) and, when both_directions,
+           recipient typings the donor lacks (GvH).
+    """
+    grouped = [(label, group_typing(entries).typing) for label, entries in parties]
+    loci = [g for g in TYPING_LOCI if any(t.get(g) for _, t in grouped)]
+    if not loci:
+        return '<p class="hint">No typing entered yet.</p>'
+
+    def cell_line(entry: str) -> str:
+        sero = _antigen(entry)
+        if serologic_entry(entry):                 # reported as serology
+            text = html.escape(entry) if mode != "allele" else \
+                f'<span class="na">({html.escape(entry)})</span>'
+        elif mode == "serology":
+            text = html.escape(sero) if sero else '<span class="na">–</span>'
+        else:
+            body = html.escape("*" + entry.split("*", 1)[1])
+            # As on the lab report: the serologic equivalent under the allele.
+            text = body + (f'<br><span class="sero">({html.escape(sero)})</span>'
+                           if mode == "brackets" and sero else "")
+        return text
+
+    out = ['<div class="hla-wrap"><table class="hla"><tr><th></th>'
+           + "".join(f"<th>{g}</th>" for g in loci) + "</tr>"]
+    for row, (label, typing) in enumerate(grouped):
+        cells = []
+        for gene in loci:
+            mine = typing.get(gene, [])
+            other = grouped[1 - row][1].get(gene, []) if level and len(grouped) == 2 else []
+            lines = []
+            for entry in mine:
+                css = ""
+                verdicts = [same_typing(entry, o, level) for o in other]
+                comparable = mode != "serology" or _antigen(entry)
+                if comparable and other and None not in verdicts and not any(verdicts):
+                    if label == "Donor":
+                        css = "mm-hvg"
+                    elif both_directions:
+                        css = "mm-gvh"
+                lines.append(f'<div class="{css}">{cell_line(entry)}</div>')
+            if len(mine) == 1:
+                lines.append('<div class="na">–</div>')
+            cells.append("<td>" + "".join(lines) + "</td>")
+        out.append(f'<tr><td class="party">{html.escape(label)}</td>'
+                   + "".join(cells) + "</tr>")
+    out.append("</table></div>")
+    return "".join(out)
+
+
 # --- defaults -------------------------------------------------------------
 UPLOAD_TYPES = ["csv", "tsv", "txt", "xlsx", "pdf"]
 DEFAULT_DONOR = "A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01"
@@ -278,45 +388,162 @@ for key, default in (("donor_text", DEFAULT_DONOR),
 
 
 # --- step 1: load ---------------------------------------------------------
-step("Step 1 — Load data from files (optional)")
+step("Step 1 — Identify the patients and load their files")
+
+ID_FIELDS = (("name", "Name"), ("sample_id", "Sample / accession ID"),
+             ("mrn", "MRN / Donor ID"), ("dob", "DOB (MM/DD/YYYY)"))
+
+
+def identifier_inputs(role: str, slug: str) -> None:
+    st.markdown(f"#### {role}")
+    left, right = st.columns(2)
+    for i, (key, label) in enumerate(ID_FIELDS):
+        (left if i % 2 == 0 else right).text_input(
+            label, key=f"id_{slug}_{key}", autocomplete="off")
+
+
+def identifiers(slug: str) -> dict[str, str]:
+    return {key: st.session_state.get(f"id_{slug}_{key}", "") for key, _ in ID_FIELDS}
+
+
+with st.expander("🔒  Patient identifiers — used for matching only, never stored",
+                 expanded=True):
+    st.markdown(
+        '<p class="hint">A report file can hold several patients. Type the '
+        'identifiers of the person you mean and only the matching report is '
+        'used. They live in this browser session\'s memory only: never written '
+        'to disk, logged, shown in results, or read out of the file — the file '
+        'is only searched for what you type. Close the tab or press Clear to '
+        'forget them.</p>', unsafe_allow_html=True)
+    st.warning("This page runs on a server. Typing a real identifier sends it "
+               "to that server, even though nothing is kept. Use real patient "
+               "data only where your institution has approved the hosting "
+               "(e.g. run it locally: `streamlit run app.py`).")
+    id_recipient, id_donor = st.columns(2)
+    with id_recipient:
+        identifier_inputs("Recipient", "recipient")
+    with id_donor:
+        identifier_inputs("Donor", "donor")
+    if st.button("Clear identifiers"):
+        for slug in ("recipient", "donor"):
+            for key, _ in ID_FIELDS:
+                st.session_state[f"id_{slug}_{key}"] = ""
+        st.rerun()
 
 tab_donor, tab_recipient, tab_ab, tab_raw = st.tabs(
     ["🧬  Donor typing", "🧬  Recipient typing",
      "🧪  Antibody results", "⚙️  Luminex raw (xPONENT)"])
 
 
+def read_typing_pages(upload) -> list[TypingPage]:
+    """Uploaded typing file -> one TypingPage per report page."""
+    if upload.name.lower().endswith(".pdf"):
+        return read_typing_pdf(upload.getvalue())
+    rows = read_rows(upload)
+    lines = [" ".join(cell for cell in row if cell) for row in rows]
+    report = parse_typing_report(
+        [[[(float(i), cell) for i, cell in enumerate(row)] for row in rows]], lines)
+    return [TypingPage(1, report, "\n".join(lines))]
+
+
+def pick_page(pages: list[TypingPage], ids: dict[str, str],
+              slug: str) -> TypingPage | None:
+    """Choose the report that belongs to the person whose identifiers were typed.
+
+    Never guesses silently: with several reports and no identifiers the user
+    picks one, and a file that does not contain the typed identifiers needs an
+    explicit confirmation before it is used.
+    """
+    candidates = [p for p in pages if p.report.typing]
+    if not candidates:
+        return None
+    entered = {k: v for k, v in ids.items() if v.strip()}
+    labels = dict(ID_FIELDS)
+
+    if not entered:
+        if len(candidates) == 1:
+            st.info("Enter this person's identifiers above to confirm the file "
+                    "is theirs.")
+            return candidates[0]
+        st.warning(f"This file holds {len(candidates)} typing reports. Enter "
+                   "identifiers above to pick the right one, or choose a page.")
+        page_no = st.selectbox("Report", [p.page for p in candidates],
+                               format_func=lambda n: f"Page {n}",
+                               key=f"{slug}_page")
+        return next(p for p in candidates if p.page == page_no)
+
+    scored = [(p, identifiers_found(p.text, entered)) for p in candidates]
+    full = [(p, f) for p, f in scored if all(f.values())]
+    if len(full) == 1:
+        page, found = full[0]
+        st.success(f"Page {page.page} matches: "
+                   + ", ".join(labels[k] for k in found))
+        return page
+    if len(full) > 1:
+        st.warning("More than one report matches these identifiers — choose one.")
+        page_no = st.selectbox("Report", [p.page for p, _ in full],
+                               format_func=lambda n: f"Page {n}",
+                               key=f"{slug}_page")
+        return next(p for p, _ in full if p.page == page_no)
+
+    best, found = max(scored, key=lambda pf: sum(pf[1].values()))
+    missing = [labels[k] for k, ok in found.items() if not ok]
+    st.error("The identifiers you typed are not all in this file "
+             f"(not found: {', '.join(missing)}). It may be another patient's "
+             "report.")
+    if st.checkbox("I have checked — this report belongs to this person",
+                   key=f"{slug}_override"):
+        if len(candidates) > 1:
+            page_no = st.selectbox("Report", [p.page for p in candidates],
+                                   index=candidates.index(best),
+                                   format_func=lambda n: f"Page {n}",
+                                   key=f"{slug}_page_override")
+            return next(p for p in candidates if p.page == page_no)
+        return best
+    return None
+
+
 def typing_tab(role: str, target_key: str, slug: str) -> None:
     """One uploader per party, so donor and recipient can never be confused."""
     st.markdown(f"### {role} HLA typing")
     st.markdown(
-        '<p class="hint">Typing report or export — CSV, Excel or PDF. Every '
-        'allele-shaped token (A*02:01, DRB1*03:01) is collected, whatever '
-        'column it sits in.</p>', unsafe_allow_html=True)
+        '<p class="hint">Lab NGS report (alleles taken from the locus table), '
+        'UNet donor summary (serology and DQA1/DPB1/DPA1), or any CSV, Excel '
+        'or PDF with alleles like A*02:01.</p>', unsafe_allow_html=True)
 
     upload = st.file_uploader(f"{role} typing file", type=UPLOAD_TYPES,
                               key=f"{slug}_file")
-
-    def parse(rows):
-        st.session_state[f"{slug}_import"] = ("ok", extract_alleles(rows))
-
-    state = import_file(upload, f"{slug}_import", parse, f"_{slug}_sig")
-    if not state:
+    if upload is None:
         return
-    if state[0] == "error":
-        st.error(state[1])
+    signature = (upload.name, upload.size)
+    if st.session_state.get(f"_{slug}_sig") != signature:
+        try:
+            st.session_state[f"{slug}_pages"] = ("ok", read_typing_pages(upload))
+        except ValueError as exc:
+            st.session_state[f"{slug}_pages"] = ("error", str(exc))
+        except Exception as exc:  # noqa: BLE001 — show the user any parser fault
+            st.session_state[f"{slug}_pages"] = ("error", f"Could not read the file: {exc}")
+        st.session_state[f"_{slug}_sig"] = signature
+    status, pages = st.session_state[f"{slug}_pages"]
+    if status == "error":
+        st.error(pages)
         return
 
-    alleles = state[1]
-    if not alleles:
-        st.error("No alleles found. Expected typing in `A*02:01` format.")
+    page = pick_page(pages, identifiers(slug), slug)
+    if page is None:
+        if not any(p.report.typing for p in pages):
+            st.error("No HLA typing found in this file.")
         return
 
-    st.success(f"**{len(alleles)}** alleles found")
-    st.markdown('<div class="mono" style="font-size:1.1rem;line-height:1.7">'
-                + " &nbsp; ".join(alleles) + "</div>", unsafe_allow_html=True)
+    report = page.report
+    st.markdown(f"Read as **{report.source}** · {len(report.entries())} typings")
+    st.markdown(typing_table([(role, report.entries())], "brackets"),
+                unsafe_allow_html=True)
+    for note in report.notes:
+        st.warning(note)
     if st.button(f"Use as {role.lower()} typing", key=f"apply_{slug}",
                  type="primary"):
-        st.session_state[target_key] = "\n".join(alleles)
+        st.session_state[target_key] = "\n".join(report.entries())
         st.rerun()
 
 
@@ -505,6 +732,37 @@ with antibody_col:
                                  label_visibility="collapsed")
     st.markdown('<p class="hint">specificity,MFI per line — e.g. B7,11200</p>',
                 unsafe_allow_html=True)
+
+# --- typing comparison -----------------------------------------------------
+st.markdown("### Typing comparison")
+sero_mode = st.radio(
+    "Serology display", ["brackets", "separate"], horizontal=True,
+    format_func={"brackets": "In brackets: *02:01:01 (A2)",
+                 "separate": "Separate serology table"}.get,
+    help="Try both; the comparison is the same, only the layout differs.")
+compare_level = "allele" if transplant == "hsct" else "antigen"
+parties = [("Recipient", [l.strip() for l in recipient_typing_text.splitlines() if l.strip()]),
+           ("Donor", [l.strip() for l in donor_text.splitlines() if l.strip()])]
+both = transplant == "hsct"
+if sero_mode == "brackets":
+    st.markdown(typing_table(parties, "brackets", compare_level, both),
+                unsafe_allow_html=True)
+else:
+    st.markdown("**Molecular typing**")
+    st.markdown(typing_table(parties, "allele", compare_level, both),
+                unsafe_allow_html=True)
+    st.markdown("**Serologic equivalents**")
+    st.markdown(typing_table(parties, "serology", "antigen", both),
+                unsafe_allow_html=True)
+legend = ('<span class="mono" style="background:#b3261e22;outline:1px solid #b3261e88;'
+          'padding:0 4px;border-radius:4px">donor typing the recipient lacks (HvG)</span>')
+if both:
+    legend += (' &nbsp; <span class="mono" style="background:#9a670022;outline:1px solid '
+               '#9a670088;padding:0 4px;border-radius:4px">recipient typing the donor '
+               'lacks (GvH)</span>')
+st.markdown(f'<p class="hint">{legend} · compared at the '
+            f'{"allele (2-field)" if compare_level == "allele" else "antigen"} level. '
+            'DQA1/DPA1/DPB1 have no serologic antigens.</p>', unsafe_allow_html=True)
 
 # --- step 3: run ----------------------------------------------------------
 step("Step 3 — Result")

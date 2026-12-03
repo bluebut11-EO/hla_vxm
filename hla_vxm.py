@@ -81,6 +81,8 @@ SPLIT_TO_BROAD: dict[str, str] = {
     "B44": "B12", "B45": "B12",
     "B62": "B15", "B63": "B15", "B75": "B15", "B76": "B15", "B77": "B15",
     "B57": "B17", "B58": "B17",
+    "B38": "B16", "B39": "B16",
+    "B60": "B40", "B61": "B40",
     "DR15": "DR2", "DR16": "DR2",
     "DR17": "DR3", "DR18": "DR3",
     "DR11": "DR5", "DR12": "DR5",
@@ -200,6 +202,9 @@ class BuiltinSerology:
                                 note="not in the built-in table")
         return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen))
 
+    def broad(self, prefix: str, number: str) -> str | None:
+        return SPLIT_TO_BROAD.get(prefix + number)
+
 
 class ImgtSerology:
     """IPD-IMGT/HLA WMDA data, through hla_sero.engine.convert()."""
@@ -232,6 +237,10 @@ class ImgtSerology:
                                 note="null allele, not expressed")
         reason = r.status + (f": {r.note}" if r.note else "")
         return SerologyCall(allele, None, status="unmapped", note=reason)
+
+    def broad(self, prefix: str, number: str) -> str | None:
+        parent = self._db.split_broad.get((prefix, number))
+        return prefix + parent if parent else None
 
 
 _serology: BuiltinSerology | ImgtSerology = BuiltinSerology()
@@ -286,8 +295,36 @@ def use_imgt_serology(release: str | None = None, *,
     return _serology.name
 
 
+# A typing entry that is already serologic, as UNet reports class I/II
+# ("A11", "Cw12", "DR52", "DQ2"). Prefix -> the label both sources use.
+_SEROLOGY_ENTRY_RE = re.compile(r"^(?:HLA-)?(CW|C|DR|DQ|DP|A|B)(\d{1,4})$", re.IGNORECASE)
+_SEROLOGY_PREFIXES = {"A": "A", "B": "B", "C": "Cw", "CW": "Cw",
+                      "DR": "DR", "DQ": "DQ", "DP": "DP"}
+
+
+def serologic_entry(entry: str) -> str | None:
+    """Canonical antigen if `entry` is a serologic typing (c12 -> Cw12), else None."""
+    m = _SEROLOGY_ENTRY_RE.match(entry.strip())
+    if not m:
+        return None
+    number = m.group(2)
+    if len(number) <= 2:
+        number = str(int(number))          # "02" -> "2"; associated "0203" kept
+    return _SEROLOGY_PREFIXES[m.group(1).upper()] + number
+
+
 def allele_to_serology(allele: str) -> SerologyCall:
-    """Serologic reading of one allele from the active source."""
+    """Serologic reading of one typing entry from the active source.
+
+    A molecular allele is converted. An entry that is already serologic (a
+    UNet donor reports "B38") is passed through, with its broad looked up in
+    the same source so broad-reactive antibodies still catch it.
+    """
+    antigen = serologic_entry(allele)
+    if antigen is not None:
+        prefix = _SEROLOGY_PREFIXES[_SEROLOGY_ENTRY_RE.match(allele.strip()).group(1).upper()]
+        return SerologyCall(antigen, antigen,
+                            _serology.broad(prefix, antigen[len(prefix):]))
     return _serology.call(normalize_allele(allele))
 
 
@@ -534,7 +571,8 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
             by_locus.setdefault(locus, []).append(a)
 
     loci: list[LocusEpletResult] = []
-    for locus in sorted(by_locus, key=lambda l: LOCUS_ORDER.index(l)):
+    # Loci outside LOCUS_ORDER (DP) sort last instead of raising.
+    for locus in sorted(by_locus, key=lambda l: (LOCUS_ORDER + [l]).index(l)):
         alleles = by_locus[locus]
         cls = _hla_class(locus)
 
@@ -675,7 +713,11 @@ def _alleles_for(alleles: list[str], gene: str, level: str) -> list[str]:
     A single reported allele is read as homozygous, which is the convention
     and also what makes unidirectional mismatches come out right.
     """
-    found = [normalize_allele(a) for a in alleles if allele_gene(a) == gene]
+    if level == "antigen":
+        # Serology-only typings (a UNet donor) count at the antigen level.
+        found = [a for a in alleles if typing_gene(a) == gene]
+    else:
+        found = [normalize_allele(a) for a in alleles if allele_gene(a) == gene]
     if level == "antigen":
         converted = []
         for allele in found:
@@ -1007,19 +1049,29 @@ def rows_from_positions(words: list[tuple[float, float, float, str]],
 
     Each word is (x0, x1, top, text).
     """
-    rows: list[list[str]] = []
+    return [[text for _, text in row]
+            for row in cells_from_positions(words, line_tolerance, column_gap)]
+
+
+def cells_from_positions(words: list[tuple[float, float, float, str]],
+                         line_tolerance: float = 3.0,
+                         column_gap: float = 7.0) -> list[list[tuple[float, str]]]:
+    """Like rows_from_positions, but each cell keeps its horizontal centre.
+
+    Column position is what tells a DRB4 cell from a DQB1 cell when the empty
+    DRB3 cell between them has no text at all.
+    """
+    rows: list[list[tuple[float, str]]] = []
     for _, group in sorted(_group_by_line(words, line_tolerance).items()):
         group.sort(key=lambda w: w[0])
-        cells: list[str] = []
-        previous_end: float | None = None
+        cells: list[list] = []              # [x0, x1, text]
         for x0, x1, _, text in group:
-            if previous_end is not None and x0 - previous_end <= column_gap:
-                cells[-1] = f"{cells[-1]} {text}"
+            if cells and x0 - cells[-1][1] <= column_gap:
+                cells[-1][1], cells[-1][2] = x1, f"{cells[-1][2]} {text}"
             else:
-                cells.append(text)
-            previous_end = x1
-        if any(cell.strip() for cell in cells):
-            rows.append(cells)
+                cells.append([x0, x1, text])
+        if any(c[2].strip() for c in cells):
+            rows.append([((c[0] + c[1]) / 2, c[2]) for c in cells])
     return rows
 
 
@@ -1211,6 +1263,270 @@ def extract_alleles(rows: list[list[str]]) -> list[str]:
                 allele = normalize_allele(hit)
                 if allele not in found:
                     found.append(allele)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 4b. Typing reports: lab NGS table, UNet donor summary
+# ---------------------------------------------------------------------------
+#
+# Two report shapes are recognised, tried in this order:
+#
+#   LAB TABLE   a grid with one column per locus ("A | B | Bw4 | Bw6 | C",
+#               "DRB1 | DRB3 | ... | DPA1") and cells like "*02:01:01 (A2)".
+#               Only the "*..." allele is taken; the lab's own serology in
+#               brackets is ignored and recomputed from the allele, so both
+#               parties are converted by the same source.
+#   UNET        DonorNet "Donor Summary": locus / value pairs ("A 11  A 30",
+#               "DR52 52", "DQA1 03", "DPB1 105:01"). Class I/II values are
+#               serologic, DQA1/DPA1/DPB1 are molecular without "*", and some
+#               labs report 2-field typing at every locus ("A 02:01").
+#
+# Columns are matched by POSITION (x), not by cell index: a text-only PDF
+# loses empty cells (an empty DRB3 column) and would shift every later locus.
+
+TYPING_LOCI = ("A", "B", "C", "DRB1", "DRB3", "DRB4", "DRB5",
+               "DQB1", "DQA1", "DPB1", "DPA1")
+_TYPING_HEADERS = {g.upper(): g for g in TYPING_LOCI}
+_LAB_IGNORED_HEADERS = {"BW4", "BW6"}
+
+# "*02:01:01", "*02:01:02G", "*51:22", "*02:01:01 (A2)" -- one allele per cell.
+_LAB_CELL_RE = re.compile(
+    r"^(?:HLA-)?(?:[A-Z]{1,4}\d?)?\*\s*(\d{2,4}(?::\d{2,3}){1,3}[A-Z]?)\s*(?:\([^)]*\))?$",
+    re.IGNORECASE)
+
+# UNet label -> gene. DR51/52/53 are the DRB5/DRB3/DRB4 products.
+_UNET_LABELS = {"A": "A", "B": "B", "C": "C", "DR": "DRB1",
+                "DR51": "DRB5", "DR52": "DRB3", "DR53": "DRB4",
+                "DQ": "DQB1", "DQB1": "DQB1", "DQA1": "DQA1",
+                "DPB1": "DPB1", "DPA1": "DPA1", "BW4": None, "BW6": None}
+_UNET_SEROLOGY_LABEL = {"A": "A", "B": "B", "C": "Cw", "DRB1": "DR",
+                        "DRB5": "DR", "DRB3": "DR", "DRB4": "DR", "DQB1": "DQ"}
+_UNET_VALUE_RE = re.compile(r"^(?:\d{1,4}(?::\d{2,3}){0,3}[A-Z]?|N-?NEGATIVE|NEGATIVE|"
+                            r"POSITIVE|POS|NEG)$", re.IGNORECASE)
+_UNET_FILLER = {"CLASS", "I", "II"}
+
+
+@dataclass
+class TypingReport:
+    """Typing read from one report page, grouped by gene, two entries max."""
+    source: str = "none"                       # "lab table" | "UNet" | "allele scan" | "none"
+    typing: dict[str, list[str]] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def entries(self) -> list[str]:
+        return [e for gene in TYPING_LOCI for e in self.typing.get(gene, [])]
+
+
+def _add(report: TypingReport, gene: str, entry: str) -> None:
+    slot = report.typing.setdefault(gene, [])
+    if len(slot) >= 2:
+        report.notes.append(f"{gene}: more than two typings, '{entry}' left out")
+    else:
+        slot.append(entry)
+
+
+def parse_lab_typing_table(rows: list[list[tuple[float, str]]]) -> TypingReport:
+    """Lab NGS grid -> typing. Each row is [(x_center, cell_text), ...].
+
+    A row of locus names sets the columns; following rows are read cell by
+    cell, each cell going to the header nearest in x. Cells must look like a
+    single "*" allele, so prose under the table ("DPB1*02:01:02 + ...") is
+    never read as a typing.
+    """
+    report = TypingReport(source="lab table")
+    headers: list[tuple[float, str]] = []
+    for row in rows:
+        names = [(x, text.strip().upper()) for x, text in row if text.strip()]
+        if len(names) >= 2 and all(n in _TYPING_HEADERS or n in _LAB_IGNORED_HEADERS
+                                   for _, n in names):
+            headers = names
+            continue
+        if not headers:
+            continue
+        for x, text in row:
+            m = _LAB_CELL_RE.match(text.strip())
+            if not m:
+                continue
+            _, header = min(headers, key=lambda h: abs(h[0] - x))
+            if header in _TYPING_HEADERS:
+                gene = _TYPING_HEADERS[header]
+                _add(report, gene, f"{gene}*{m.group(1).upper()}")
+    return report
+
+
+def parse_unet_typing(lines: list[str]) -> TypingReport:
+    """UNet donor summary text -> typing.
+
+    A line is read only if it is made entirely of label/value pairs (plus the
+    words CLASS I / II), so narrative text elsewhere on the page is ignored.
+    "N-Negative" means the locus is not present and adds nothing.
+    """
+    report = TypingReport(source="UNet")
+    for line in lines:
+        pairs = _unet_pairs(line)
+        for label, value in pairs:
+            gene = _UNET_LABELS[label.upper()]
+            value = value.upper()
+            if gene is None or not value[0].isdigit():
+                continue                       # Bw4/Bw6, Positive, N-Negative
+            if ":" in value or gene not in _UNET_SEROLOGY_LABEL:
+                _add(report, gene, f"{gene}*{value}")       # molecular
+            else:
+                _add(report, gene, _UNET_SEROLOGY_LABEL[gene] + str(int(value)))
+    return report
+
+
+def _unet_pairs(line: str) -> list[tuple[str, str]]:
+    """Label/value pairs of a UNet line, or [] if the line is anything else.
+
+    A label with no value (a blank homozygous column) is skipped; any token
+    that is neither label nor value marks the line as prose.
+    """
+    tokens = [t for t in line.split() if t.upper() not in _UNET_FILLER]
+    pairs: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        label = tokens[i]
+        if label.upper() not in _UNET_LABELS:
+            return []
+        if i + 1 < len(tokens) and tokens[i + 1].upper() not in _UNET_LABELS:
+            if not _UNET_VALUE_RE.match(tokens[i + 1]):
+                return []
+            pairs.append((label, tokens[i + 1]))
+            i += 2
+        else:
+            i += 1
+    return pairs
+
+
+def typing_gene(entry: str) -> str | None:
+    """Gene of a typing entry, molecular or serologic.
+
+    'DRB1*04:04:01' -> 'DRB1';  'Cw12' -> 'C';  'DR52' -> 'DRB3';  'DQ2' -> 'DQB1'.
+    """
+    antigen = serologic_entry(entry)
+    if antigen is None:
+        gene = normalize_allele(entry).split("*", 1)[0]
+        return gene if gene in _TYPING_HEADERS else None
+    for gene, prefix in (("A", "A"), ("B", "B"), ("C", "Cw"), ("DQB1", "DQ"), ("DPB1", "DP")):
+        if antigen.startswith(prefix) and antigen[len(prefix):].isdigit():
+            return gene
+    return {"DR51": "DRB5", "DR52": "DRB3", "DR53": "DRB4"}.get(antigen, "DRB1")
+
+
+def group_typing(entries: list[str]) -> TypingReport:
+    """Free-form entries (text box, allele scan) -> typing grouped by gene."""
+    report = TypingReport(source="allele scan")
+    for entry in entries:
+        gene = typing_gene(entry)
+        if gene is None:
+            report.notes.append(f"'{entry}' is not a recognised HLA typing")
+        else:
+            _add(report, gene, entry.strip())
+    return report
+
+
+def parse_typing_report(row_sets: list[list[list[tuple[float, str]]]],
+                        lines: list[str]) -> TypingReport:
+    """One report page -> typing: lab table, then UNet, then any alleles.
+
+    `row_sets` are alternative readings of the same page (ruled tables first,
+    then word positions); the first that yields a lab table wins.
+    """
+    for rows in row_sets:
+        report = parse_lab_typing_table(rows)
+        if report.typing:
+            return report
+    report = parse_unet_typing(lines)
+    if report.typing:
+        return report
+    return group_typing(extract_alleles([[line] for line in lines]))
+
+
+@dataclass
+class TypingPage:
+    """One PDF page: its typing, plus its text for the identifier check.
+
+    `text` lives in memory only; callers must not store or display it.
+    """
+    page: int
+    report: TypingReport
+    text: str = field(repr=False, default="")
+
+
+def read_typing_pdf(data: bytes) -> list[TypingPage]:
+    """PDF bytes -> one TypingPage per page. Needs pdfplumber (imported lazily)."""
+    try:
+        import pdfplumber
+    except ImportError as exc:
+        raise ValueError("Reading PDFs needs pdfplumber (pip install pdfplumber).") from exc
+
+    pages: list[TypingPage] = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for number, page in enumerate(pdf.pages, start=1):
+            table_rows = [[(float(i), (cell or "").replace("\n", " "))
+                           for i, cell in enumerate(row)]
+                          for table in page.extract_tables() for row in table]
+            words = [(w["x0"], w["x1"], w["top"], w["text"])
+                     for w in page.extract_words()]
+            text = page.extract_text() or ""
+            report = parse_typing_report(
+                [table_rows, cells_from_positions(words)], text.splitlines())
+            pages.append(TypingPage(number, report, text))
+    if not any(p.text.strip() for p in pages):
+        raise ValueError("This PDF has no text layer - it looks like a scan. OCR "
+                         "would be needed, and OCR output must be checked by eye.")
+    return pages
+
+
+# ---------------------------------------------------------------------------
+# 4c. Identifier check (in memory only)
+# ---------------------------------------------------------------------------
+#
+# A file can hold several patients' reports. The user types the identifiers
+# of the person they mean; we only SEARCH a page for what was typed. Nothing
+# is extracted from the file, stored, or returned except found / not found.
+
+def _norm_words(text: str) -> str:
+    return " " + " ".join(re.findall(r"[a-z0-9]+", text.lower())) + " "
+
+
+def _date_variants(value: str) -> list[str]:
+    """'1990-11-02' / '11/02/1990' -> the spellings a report may use."""
+    from datetime import datetime
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%m/%d/%y"):
+        try:
+            d = datetime.strptime(value.strip(), fmt)
+            break
+        except ValueError:
+            continue
+    else:
+        return [value]
+    return [d.strftime("%m/%d/%Y"), f"{d.month}/{d.day}/{d.year}",
+            d.strftime("%Y-%m-%d"), d.strftime("%m-%d-%Y"), d.strftime("%d-%b-%Y")]
+
+
+def identifiers_found(text: str, identifiers: dict[str, str]) -> dict[str, bool]:
+    """Which of the typed identifiers appear in `text` (field -> found).
+
+    Matching ignores case and punctuation. A name matches when every word of
+    it appears ("Jane Doe" finds "DOE, JANE"). Empty fields are skipped.
+    """
+    haystack = _norm_words(text)
+    words = set(haystack.split())
+    found: dict[str, bool] = {}
+    for name, value in identifiers.items():
+        value = (value or "").strip()
+        if not value:
+            continue
+        if name == "name":
+            parts = _norm_words(value).split()
+            found[name] = bool(parts) and all(p in words for p in parts)
+        elif name == "dob":
+            found[name] = any(_norm_words(v) in haystack for v in _date_variants(value))
+        else:
+            found[name] = _norm_words(value) in haystack
     return found
 
 
