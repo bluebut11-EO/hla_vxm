@@ -504,7 +504,37 @@ def two_field(allele: str) -> str:
     return f"{gene}*{':'.join(fields.split(':')[:2])}" if fields else gene
 
 
-def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
+# DQ and DP antigens are alpha/beta HETERODIMERS. Labs differ:
+#   "separate"  each chain is its own target (the usual serologic reading).
+#               A heterodimer bead counts for both chains (may over-call).
+#   "complex"   a bead whose MOLECULAR name gives both chains is one antigen:
+#               the donor must carry both (cis or trans, so any alpha x beta).
+# Without a molecular name there is only the vendor's serology, so "complex"
+# falls back to the chain the serologic name describes.
+CHAIN_MODES = ("separate", "complex")
+_CHAIN_PAIRS = {"DQA1": "DQB1", "DPA1": "DPB1"}
+DIMER_JOIN = "+"
+
+
+def heterodimer(specificity: str) -> tuple[str, str] | None:
+    """'DQA1*05:01/DQB1*02:01' -> ('DQA1*05:01', 'DQB1*02:01'); else None."""
+    alleles = [normalize_allele(a) for a in ALLELE_RE.findall(specificity)]
+    by_gene = {a.partition("*")[0]: a for a in alleles}
+    if len(alleles) != 2:
+        return None
+    for alpha, beta in _CHAIN_PAIRS.items():
+        if alpha in by_gene and beta in by_gene:
+            return two_field(by_gene[alpha]), two_field(by_gene[beta])
+    return None
+
+
+def _first_field(allele: str) -> str:
+    gene, _, fields = allele.partition("*")
+    return f"{gene}*{fields.split(':')[0]}"
+
+
+def antibody_targets(specificity: str,
+                     chain_mode: str = "separate") -> tuple[list[str], list[str]]:
     """One antibody specificity -> (crossmatch targets, parts not understood).
 
     Serologic names and class I / DRB / DQB1 alleles become antigens (B*07:02
@@ -512,6 +542,16 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
     ("DQA1*05:01/DQB1*02:01") is split into BOTH chains: the bead alone cannot
     say which chain the antibody sees, so each one counts (may over-call).
     """
+    pair = heterodimer(specificity)
+    if pair and chain_mode == "complex":
+        return [DIMER_JOIN.join(pair)], []
+    if pair:
+        # Separately, at the vendor's level: beta by its serology (DQ2) or
+        # first field (DPB1*23), alpha by first field (DQA1*05).
+        alpha, beta = pair
+        beta_target = (_first_field(beta) if beta.startswith("DPB1")
+                       else to_serologic(beta) or beta)
+        return [_first_field(alpha), beta_target], []
     targets: list[str] = []
     unconverted: list[str] = []
     gene = ""
@@ -540,7 +580,8 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
 
 
 def unacceptable_antigens(recipient: Recipient,
-                          mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> dict[str, int]:
+                          mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                          chain_mode: str = "separate") -> dict[str, int]:
     """Specificities with antibody MFI at or above the cutoff -> {target: mfi}.
 
     Targets are serologic antigens, or alleles for DQA1/DPA1/DPB1. An allele
@@ -550,16 +591,62 @@ def unacceptable_antigens(recipient: Recipient,
     ua: dict[str, int] = {}
     for ab in recipient.antibodies:
         if ab.mfi >= mfi_cutoff:
-            targets, unconverted = antibody_targets(ab.specificity)
+            targets, unconverted = antibody_targets(ab.specificity, chain_mode)
             # keep the strongest MFI if a target appears more than once
             for target in targets + unconverted:
                 ua[target] = max(ua.get(target, 0), ab.mfi)
     return ua
 
 
+def donor_chain(chain: str, donor: Donor) -> tuple[list[str], bool]:
+    """Donor entries carrying one DQ/DP chain -> (matching entries, gene typed?).
+
+    Molecular entries match at the lower common resolution; a serology-only
+    entry ("DQ2") matches a beta chain with that serology, since it cannot
+    rule the allele out.
+    """
+    gene = chain.partition("*")[0]
+    antigen = allele_to_serology(chain).antigen
+    found, typed = [], False
+    for raw in donor.alleles:
+        entry = raw.strip()
+        if typing_gene(entry) != gene:
+            continue
+        typed = True
+        if "*" in entry:
+            if alleles_match(entry, chain):
+                found.append(normalize_allele(entry))
+        elif antigen and serologic_entry(entry) == antigen:
+            found.append(entry)
+    return found, typed
+
+
+def heterodimer_hits(donor: Donor, ua: dict[str, int]) -> list["CrossmatchHit"]:
+    """Hits for 'complex' targets: the donor must carry BOTH chains.
+
+    Any alpha pairs with any beta (cis or trans), so a chain from each
+    haplotype still forms the antigen. A chain the donor was not typed for
+    cannot be ruled out, so it counts, and the hit says so.
+    """
+    hits = []
+    for target, mfi in ua.items():
+        if DIMER_JOIN not in target:
+            continue
+        alpha, beta = target.split(DIMER_JOIN)
+        (a_found, a_typed), (b_found, b_typed) = donor_chain(alpha, donor), donor_chain(beta, donor)
+        a_ok, b_ok = a_found or not a_typed, b_found or not b_typed
+        if a_ok and b_ok:
+            parts = [" / ".join(a_found) or f"{alpha.partition('*')[0]} not typed",
+                     " / ".join(b_found) or f"{beta.partition('*')[0]} not typed"]
+            level = "heterodimer" if a_found and b_found else "heterodimer (chain not typed)"
+            hits.append(CrossmatchHit(" + ".join(parts), target, mfi, level))
+    return hits
+
+
 def virtual_crossmatch(donor: Donor,
                        recipient: Recipient,
-                       mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> CrossmatchResult:
+                       mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                       chain_mode: str = "separate") -> CrossmatchResult:
     """Predict the crossmatch by comparing donor antigens to recipient UA.
 
     A donor antigen is incompatible if:
@@ -586,7 +673,7 @@ def virtual_crossmatch(donor: Donor,
         if call.antigen is not None and call.antigen not in broad_of:
             donor_antigens.append(call.antigen)
             broad_of[call.antigen] = call.broad
-    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    ua = unacceptable_antigens(recipient, mfi_cutoff, chain_mode)
 
     hits: list[CrossmatchHit] = []
     for antigen in donor_antigens:
@@ -600,8 +687,9 @@ def virtual_crossmatch(donor: Donor,
     # with no serology) are compared with every MOLECULAR donor allele.
     molecular = [normalize_allele(a) for a in donor.alleles if "*" in a]
     serologic = [serologic_entry(a) for a in donor.alleles if serologic_entry(a)]
+    hits += heterodimer_hits(donor, ua)
     for target, mfi in ua.items():
-        if "*" not in target:
+        if "*" not in target or DIMER_JOIN in target:
             continue
         for allele in dict.fromkeys(molecular):
             if alleles_match(allele, target):
@@ -689,7 +777,7 @@ def vendor_name(target: str) -> str:
 
 def _allele_antibodies(allele: str, ua: dict[str, int]) -> list[str]:
     return [f"anti-{vendor_name(t)} ({m})" for t, m in ua.items()
-            if "*" in t and alleles_match(allele, t)]
+            if "*" in t and DIMER_JOIN not in t and alleles_match(allele, t)]
 
 
 def _path(route: str, via: str, ua: dict[str, int]) -> ComparisonPath:
@@ -708,7 +796,8 @@ _REASONS = {
 
 
 def trace_typing(donor: Donor, recipient: Recipient,
-                 mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> list[TypingTrace]:
+                 mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                 chain_mode: str = "separate") -> list[TypingTrace]:
     """One row per donor typing entry: how it reached the antibody list.
 
     Entries that leave the G code -> serology path get a reason and the
@@ -717,7 +806,8 @@ def trace_typing(donor: Donor, recipient: Recipient,
     antibody list. A path is a lead for the reviewer, not a call: the
     crossmatch itself keeps such an entry indeterminate.
     """
-    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    ua = unacceptable_antigens(recipient, mfi_cutoff, chain_mode)
+    dimers = heterodimer_hits(donor, ua)
     rows: list[TypingTrace] = []
     for raw in donor.alleles:
         entry = raw.strip()
@@ -768,6 +858,14 @@ def trace_typing(donor: Donor, recipient: Recipient,
                     tried.add(via)
                     row.paths.append(_path(route, via, ua))
         rows.append(row)
+    # A heterodimer antibody belongs to each donor chain that formed it.
+    for row in rows:
+        name = normalize_allele(row.entry) if "*" in row.entry else row.entry
+        for hit in dimers:
+            if name in re.split(r" \+ | / ", hit.donor_antigen):
+                label = f"anti-{hit.matched_specificity.replace(DIMER_JOIN, '/')} ({hit.mfi})"
+                if label not in row.antibodies:
+                    row.antibodies.append(label)
     return rows
 
 
@@ -1255,17 +1353,24 @@ _SPEC_OR_DIMER = rf"{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?"
 _SERO = rf"(?:HLA-)?({_ANTIGEN_PAT})"
 _MOL = rf"(?:HLA-)?({_ALLELE_PAT})"
 _SERO_FIRST_RE = re.compile(rf"^{_SERO}\s*[(\[]?\s*{_MOL}\s*[)\]]?$", re.IGNORECASE)
+# Serology with a DQ/DP bead's two chains: "DQ2 (DQA1*05:01/DQB1*02:01)".
+_DIMER = rf"(?:HLA-)?{_ALLELE_PAT}\s*[/,+]\s*(?:HLA-)?{_ALLELE_PAT}"
+_SERO_DIMER_RE = re.compile(rf"^{_SERO}\s*[(\[]?\s*({_DIMER})\s*[)\]]?$", re.IGNORECASE)
 _MOL_FIRST_RE = re.compile(rf"^{_MOL}\s*[(\[]?\s*{_SERO}\s*[)\]]?$", re.IGNORECASE)
 SPEC_CELL_RE = re.compile(
     rf"^(?:{_SPEC_OR_DIMER}"
     rf"|(?:HLA-)?{_ANTIGEN_PAT}\s*[(\[]?\s*(?:HLA-)?{_ALLELE_PAT}\s*[)\]]?"
-    rf"|(?:HLA-)?{_ALLELE_PAT}\s*[(\[]?\s*(?:HLA-)?{_ANTIGEN_PAT}\s*[)\]]?)$",
+    rf"|(?:HLA-)?{_ALLELE_PAT}\s*[(\[]?\s*(?:HLA-)?{_ANTIGEN_PAT}\s*[)\]]?"
+    rf"|(?:HLA-)?{_ANTIGEN_PAT}\s*[(\[]?\s*{_DIMER}\s*[)\]]?)$",
     re.IGNORECASE)
 
 
 def split_serology_allele(cell: str) -> tuple[str, str] | None:
     """'B52 (B*52:01:01)' or 'B*52:01 (B52)' -> ('B52', 'B*52:01'); else None."""
     text = cell.strip()
+    m = _SERO_DIMER_RE.match(text)
+    if m and heterodimer(m.group(2)):
+        return normalize_specificity(m.group(1)), "/".join(heterodimer(m.group(2)))
     m = _SERO_FIRST_RE.match(text)
     if m:
         return normalize_specificity(m.group(1)), two_field(m.group(2))
@@ -1494,6 +1599,8 @@ def parse_antibody_table(rows: list[list[str]],
         both = split_serology_allele(spec)
         if both:
             spec, molecular = both
+        elif heterodimer(molecular_text):
+            molecular = "/".join(heterodimer(molecular_text))
         elif ALLELE_RE.fullmatch(molecular_text.strip()):
             molecular = two_field(molecular_text)
         if mfi is None:
@@ -1626,10 +1733,15 @@ def antibodies_for_crossmatch(
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        # Always the vendor's serologic name: the bead panel is defined in
-        # it, and many more typed alleles exist than beads. The molecular
-        # name is shown beside it, never compared.
-        targets, failed = antibody_targets(item.specificity)
+        # The vendor's serologic name: the bead panel is defined in it, and
+        # many more typed alleles exist than beads. A single-allele molecular
+        # name is shown, never compared. The exception is a DQ/DP bead whose
+        # molecular name gives BOTH chains: it is kept, and the lab's chain
+        # mode (separate / complex) decides how it is read.
+        if heterodimer(item.molecular):
+            targets, failed = [item.molecular], []
+        else:
+            targets, failed = antibody_targets(item.specificity)
         if failed and item.specificity not in unconverted:
             unconverted.append(item.specificity)
         for target in targets:

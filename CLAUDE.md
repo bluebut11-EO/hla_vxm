@@ -35,8 +35,15 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   (UNet "DQA1*05") cannot rule an antibody out, so it counts as a match.
 - `antibody_targets` turns one specificity into crossmatch targets: antigens
   for class I / DRB / DQB1 (alleles converted), alleles for DQA1/DPA1/DPB1.
-  A heterodimer bead ("DQA1*05:01/DQB1*02:01") counts BOTH chains, because
-  the bead alone cannot say which chain the antibody sees (may over-call).
+- DQ / DP chain mode (`chain_mode`, sidebar option; labs differ):
+  "separate" — a heterodimer bead ("DQA1*05:01/DQB1*02:01") counts for EACH
+  chain at the vendor's level (alpha first field, DQB1 serology, DPB1 first
+  field); either chain in the donor is a hit (may over-call).
+  "complex" — when the molecular name gives both chains it is ONE antigen
+  (`heterodimer_hits`): the donor must carry both, any alpha with any beta
+  (cis or trans). A chain the donor was not typed for, or a serology-only
+  beta ("DQ2"), cannot rule it out and counts. Without a molecular name only
+  the serology is known, so both modes read the antibody the same way.
 - Eplet mismatch (HLAMatchmaker principle, `eplet_mismatch`): a donor eplet is a
   mismatch only if it is absent from ALL of the recipient's own alleles of the
   same HLA class (intra- and inter-locus). Reported per locus beside the classic

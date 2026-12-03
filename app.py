@@ -223,6 +223,16 @@ with st.sidebar:
                 use_builtin_serology()
     else:
         use_builtin_serology()
+    chain_mode = st.radio(
+        "DQ / DP antibodies", ["separate", "complex"],
+        format_func={"separate": "Each chain separately",
+                     "complex": "Heterodimer (both chains)"}.get,
+        help="Labs differ. SEPARATE: DQA1, DQB1, DPA1 and DPB1 are each "
+             "compared on their own; a DQA1*05:01/DQB1*02:01 bead counts for "
+             "both chains. HETERODIMER: when the antibody's molecular name gives "
+             "both chains, it is one antigen and the donor must carry both "
+             "(cis or trans). Without a molecular name only the vendor's "
+             "serology is known, so both options read it the same way.")
     import_positives_only = st.checkbox(
         "Import positives only", value=True,
         help="Uncheck to import every bead and filter them on screen. "
@@ -862,8 +872,8 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
     recipient_alleles = [line.strip() for line in recipient_typing_text.splitlines()
                          if line.strip()]
     recipient = Recipient("recipient-input", antibodies, recipient_alleles)
-    result = virtual_crossmatch(donor, recipient, mfi_cutoff)
-    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    result = virtual_crossmatch(donor, recipient, mfi_cutoff, chain_mode)
+    ua = unacceptable_antigens(recipient, mfi_cutoff, chain_mode)
 
     # Any DSA makes it POSITIVE regardless of unmapped alleles. With no DSA,
     # unmapped alleles mean we could not check part of the donor type, so the
@@ -993,7 +1003,7 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
         st.dataframe([
             {
                 "Donor antigen": h.donor_antigen,
-                "Antibody": "anti-" + vendor_name(h.matched_specificity),
+                "Antibody": "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
                 "MFI": h.mfi,
                 "Match": h.match_level,
             }
@@ -1011,7 +1021,7 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
 
     # --- typing -> serology -> antibody list -----------------------------
     st.markdown("#### Donor typing → serology → antibody list")
-    trace = trace_typing(donor, recipient, mfi_cutoff)
+    trace = trace_typing(donor, recipient, mfi_cutoff, chain_mode)
     st.dataframe([{
         "Donor typing": t.entry,
         "Read as": t.resolved_as,
