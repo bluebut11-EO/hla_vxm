@@ -40,6 +40,11 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     align_rows_to_header,
     cells_from_positions,
     allele_level_shorthand,
+    DEFAULT_BEAD_NAMES,
+    bead_name_allele,
+    bead_names,
+    parse_bead_names,
+    set_bead_names,
     extract_alleles,
     read_typing_pdf,
     parse_typing_report,
@@ -221,6 +226,21 @@ with st.sidebar:
                 use_builtin_serology()
     else:
         use_builtin_serology()
+    with st.expander("Vendor bead names"):
+        st.caption("Bead labels that look like serology but name ONE allele "
+                   "(One Lambda: Cw17 is the C*17:02 bead). Matched allele to "
+                   "allele, never through serology. One per line: name = allele. "
+                   "Kept for this session only.")
+        bead_text = st.text_area(
+            "Bead name = allele", key="bead_names_text", height=110,
+            value="\n".join(f"{k} = {v}" for k, v in DEFAULT_BEAD_NAMES.items()))
+        names, bad_lines = parse_bead_names(bead_text)
+        for line in bad_lines:
+            st.warning(f"Not understood: {line.replace('*', chr(92) + '*')}")
+    set_bead_names(names)
+    if st.session_state.get("_bead_names_used") != names:
+        st.session_state["_bead_names_used"] = names
+        st.session_state.pop("_ab_sig", None)   # re-read the antibody file
     import_positives_only = st.checkbox(
         "Import positives only", value=True,
         help="Uncheck to import every bead and filter them on screen. "
@@ -395,10 +415,29 @@ DEFAULT_DONOR = "A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01"
 DEFAULT_ANTIBODIES = "B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3800\nB8,1500"
 DEFAULT_RECIPIENT = ("A*01:01\nA*23:01\nB*44:02\nB*35:01\n"
                      "DRB1*01:01\nDRB1*15:01\nDQB1*06:02")
-for key, default in (("donor_text", DEFAULT_DONOR),
-                     ("antibody_text", DEFAULT_ANTIBODIES),
-                     ("recipient_text", DEFAULT_RECIPIENT)):
+DEMO_INPUTS = {"donor_text": ("Donor typing", DEFAULT_DONOR),
+               "antibody_text": ("Recipient antibodies", DEFAULT_ANTIBODIES),
+               "recipient_text": ("Recipient typing", DEFAULT_RECIPIENT)}
+for key, (_, default) in DEMO_INPUTS.items():
     st.session_state.setdefault(key, default)
+
+
+def md_safe(text: str) -> str:
+    """Escape '*' so A*02:01 is not read as Markdown italics."""
+    return text.replace("*", "\\*")
+
+
+def apply_input(key: str, text: str) -> None:
+    """Load real data into one input and clear the demo values in the others.
+
+    Leaving the example antibodies beside a real typing would produce a
+    real-looking DSA that belongs to no patient.
+    """
+    st.session_state[key] = text
+    for other, (_, default) in DEMO_INPUTS.items():
+        if other != key and st.session_state.get(other) == default:
+            st.session_state[other] = ""
+    st.rerun()
 
 
 # --- step 1: load ---------------------------------------------------------
@@ -584,11 +623,10 @@ def typing_tab(role: str, target_key: str, slug: str) -> None:
     st.markdown(typing_table([(role, report.entries())], "brackets"),
                 unsafe_allow_html=True)
     for note in report.notes:
-        st.warning(note)
+        st.warning(md_safe(note))
     if st.button(f"Use as {role.lower()} typing", key=f"apply_{slug}",
                  type="primary"):
-        st.session_state[target_key] = "\n".join(report.entries())
-        st.rerun()
+        apply_input(target_key, "\n".join(report.entries()))
 
 
 with tab_donor:
@@ -635,24 +673,28 @@ with tab_ab:
                         width="stretch", hide_index=True, height=260)
             with right:
                 if converted:
-                    st.markdown("**Serologic equivalents used for crossmatch**")
+                    st.markdown("**Used for crossmatch**")
                     st.dataframe(
-                        [{"Antigen": a.specificity, "MFI": a.mfi} for a in converted],
+                        [{"Target": (f"{a.specificity} = {bead_name_allele(a.specificity)}"
+                                     if bead_name_allele(a.specificity) else a.specificity),
+                          "MFI": a.mfi} for a in converted],
                         width="stretch", hide_index=True, height=260)
 
             shorthand = [a.specificity for a in report.antibodies
                          if not a.molecular and allele_level_shorthand(a.specificity)]
             if shorthand:
                 st.info(
-                    "No molecular name for **" + ", ".join(shorthand) + "**, so "
-                    "each is read at 1 field (DP23 → DPB1\\*23) and matches every "
-                    "donor DPB1\\*23:xx. This can over-call, never under-call; "
-                    "it resolves once the report gives the molecular name.")
+                    "No molecular name for **" + ", ".join(shorthand) + "** (and not "
+                    "in the vendor bead names), so each is read at 1 field ("
+                    + md_safe(f"{shorthand[0]} → {allele_level_shorthand(shorthand[0])}")
+                    + ") and matches every donor allele in that group. This can "
+                    "over-call, never under-call. Add the bead to the vendor bead "
+                    "names, or wait for the report's molecular name, to make it exact.")
             if unconverted:
                 st.warning(
                     "No serologic equivalent, so these cannot be compared to a "
                     "donor antigen and were left out: **"
-                    + ", ".join(unconverted)
+                    + md_safe(", ".join(unconverted))
                     + "** — kept in the list they would match nothing, which "
                       "reads as a negative crossmatch.")
             if report.skipped:
@@ -663,9 +705,8 @@ with tab_ab:
                         width="stretch", hide_index=True)
             if converted and st.button("Use as recipient antibodies",
                                        key="apply_ab", type="primary"):
-                st.session_state["antibody_text"] = "\n".join(
-                    f"{a.specificity},{a.mfi}" for a in converted)
-                st.rerun()
+                apply_input("antibody_text", "\n".join(
+                    f"{a.specificity},{a.mfi}" for a in converted))
 
 with tab_raw:
     st.markdown("### Luminex raw export")
@@ -735,7 +776,7 @@ with tab_raw:
                             width="stretch", hide_index=True)
                     if call.unconverted:
                         st.warning("No serologic equivalent, left out: "
-                                   + ", ".join(call.unconverted))
+                                   + md_safe(", ".join(call.unconverted)))
                     if call.excluded:
                         with st.expander(f"{len(call.excluded)} beads excluded on QC"):
                             st.write("\n".join(f"- {e}" for e in call.excluded))
@@ -754,12 +795,18 @@ with tab_raw:
                     if call.antibodies and st.button(
                             "Use as recipient antibodies", key="apply_raw",
                             type="primary"):
-                        st.session_state["antibody_text"] = "\n".join(
-                            f"{a.specificity},{a.mfi}" for a in call.antibodies)
-                        st.rerun()
+                        apply_input("antibody_text", "\n".join(
+                            f"{a.specificity},{a.mfi}" for a in call.antibodies))
 
 # --- step 2: review -------------------------------------------------------
 step("Step 2 — Check the inputs")
+
+demo_left = [label for key, (label, default) in DEMO_INPUTS.items()
+             if st.session_state.get(key) == default]
+if demo_left:
+    st.warning("**Example data, not a patient:** " + ", ".join(demo_left)
+               + " still hold the built-in demo values. Load or type real "
+                 "data first; loading a file clears the remaining examples.")
 
 donor_col, recipient_col, antibody_col = st.columns(3)
 
@@ -969,7 +1016,9 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
         st.dataframe([
             {
                 "Donor antigen": h.donor_antigen,
-                "Antibody": f"anti-{h.matched_specificity}",
+                "Antibody": "anti-" + next(
+                    (f"{name} ({allele})" for name, allele in bead_names().items()
+                     if allele == h.matched_specificity), h.matched_specificity),
                 "MFI": h.mfi,
                 "Match": h.match_level,
             }
@@ -980,9 +1029,9 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
 
     if result.unmapped_alleles:
         st.warning("Unmapped alleles (indeterminate): "
-                   + ", ".join(result.unmapped_alleles))
+                   + md_safe(", ".join(result.unmapped_alleles)))
     for note in result.serology_notes:
-        st.info(note)
+        st.info(md_safe(note))
     st.caption(f"Serology source: {result.serology_source}")
 
     # --- eplet mismatch (HLAMatchmaker principle) -------------------------
@@ -1004,7 +1053,7 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
         ], width="stretch", hide_index=True)
         if em.unmapped_alleles:
             st.warning("No eplet data — affected loci are indeterminate: "
-                       + ", ".join(em.unmapped_alleles))
+                       + md_safe(", ".join(em.unmapped_alleles)))
         st.markdown(
             '<p class="hint">A donor eplet counts as a mismatch only if the '
             'recipient carries it on none of their own same-class alleles. '

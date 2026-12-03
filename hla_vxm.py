@@ -490,6 +490,53 @@ def two_field(allele: str) -> str:
     return f"{gene}*{':'.join(fields.split(':')[:2])}" if fields else gene
 
 
+# Vendor bead NAMES that are not WHO serology. One Lambda labels some beads
+# with a serology-like name that is really one allele: "Cw17" is the
+# C*17:02 bead (there is no serologic Cw17), "DP23" is DPB1*23:01. Read as
+# serology they would match nothing, so they are looked up here first.
+# Only names the lab has confirmed belong here; the UI lets a lab extend the
+# list per session (set_bead_names). This is naming, not a lot's bead map.
+DEFAULT_BEAD_NAMES: dict[str, str] = {
+    "Cw17": "C*17:02",
+    "DP23": "DPB1*23:01",
+}
+_bead_names: dict[str, str] = dict(DEFAULT_BEAD_NAMES)
+
+
+def set_bead_names(names: dict[str, str]) -> None:
+    """Replace the bead-name -> allele table (keys compared case-insensitively)."""
+    global _bead_names
+    _bead_names = {k.strip(): normalize_allele(v) for k, v in names.items()
+                   if k.strip() and v.strip()}
+
+
+def bead_names() -> dict[str, str]:
+    return dict(_bead_names)
+
+
+def bead_name_allele(specificity: str) -> str | None:
+    """'Cw17' -> 'C*17:02' when the lab's bead-name table says so, else None."""
+    key = re.sub(r"^HLA-", "", specificity.strip(), flags=re.IGNORECASE).upper()
+    return next((allele for name, allele in _bead_names.items()
+                 if name.upper() == key), None)
+
+
+def parse_bead_names(text: str) -> tuple[dict[str, str], list[str]]:
+    """'Cw17 = C*17:02' per line -> ({name: allele}, lines not understood)."""
+    names: dict[str, str] = {}
+    bad: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = re.fullmatch(r"\s*(?:HLA-)?([A-Za-z]+\d+)\s*(?:=|,|->|\t)\s*(\S+)\s*", line)
+        allele = normalize_allele(m.group(2)) if m else ""
+        if m and ALLELE_RE.fullmatch(allele):
+            names[m.group(1)] = allele
+        else:
+            bad.append(line.strip())
+    return names, bad
+
+
 def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
     """One antibody specificity -> (crossmatch targets, parts not understood).
 
@@ -508,12 +555,24 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
             part = f"{gene}*{part}"                   # "DPB1*04:01/04:02"
         if "*" in part:
             gene = normalize_allele(part).partition("*")[0]
+        if "*" not in part and bead_name_allele(part):
+            # "Cw17" bead -> exactly C*17:02. Not via serology: IMGT reads
+            # C*17:01 as Cw17 too, and the bead does not test C*17:01.
+            target = bead_name_allele(part)
+            gene = target.partition("*")[0]
+            if target not in targets:
+                targets.append(target)
+            continue
         if gene in ALLELE_LEVEL_GENES and "*" in part:
             target = normalize_allele(part)
         elif allele_level_shorthand(part):
             target = allele_level_shorthand(part)
         else:
             target = to_serologic(part)
+            if target is None and ALLELE_RE.fullmatch(normalize_allele(part)):
+                # An allele with no serologic equivalent (C*17:02) is still a
+                # valid target: compare it allele to allele with the donor.
+                target = normalize_allele(part)
         if target is None:
             unconverted.append(part)
         elif target not in targets:
@@ -578,10 +637,25 @@ def virtual_crossmatch(donor: Donor,
         broad = broad_of[antigen]
         if broad and broad in ua:
             hits.append(CrossmatchHit(antigen, broad, ua[broad], "broad/split"))
-    for allele in allele_level:
-        for target, mfi in ua.items():
-            if "*" in target and alleles_match(allele, target):
+    # Allele targets (DQA1/DPA1/DPB1, bead names such as Cw17 = C*17:02, alleles
+    # with no serology) are compared with every MOLECULAR donor allele.
+    molecular = [normalize_allele(a) for a in donor.alleles if "*" in a]
+    serologic = [serologic_entry(a) for a in donor.alleles if serologic_entry(a)]
+    for target, mfi in ua.items():
+        if "*" not in target:
+            continue
+        for allele in dict.fromkeys(molecular):
+            if alleles_match(allele, target):
                 hits.append(CrossmatchHit(allele, target, mfi, "allele"))
+        if serologic:
+            # A serology-only donor (UNet "Cw17") cannot rule an allele out.
+            antigen = allele_to_serology(target).antigen
+            for entry in serologic:
+                if antigen and entry == antigen:
+                    hits.append(CrossmatchHit(entry, target, mfi, "allele (serology)"))
+                elif not antigen and typing_gene(entry) == allele_gene(target):
+                    notes.append(f"{entry}: serology only, cannot be compared with "
+                                 f"the anti-{target} allele antibody")
 
     result = "POSITIVE" if hits else "NEGATIVE"
     return CrossmatchResult(
@@ -1321,6 +1395,8 @@ def parse_antibody_table(rows: list[list[str]],
             spec, molecular = both
         elif ALLELE_RE.fullmatch(molecular_text.strip()):
             molecular = two_field(molecular_text)
+        elif bead_name_allele(spec):
+            molecular = bead_name_allele(spec)        # "Cw17" bead = C*17:02
         if mfi is None:
             report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
@@ -1451,8 +1527,15 @@ def antibodies_for_crossmatch(
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        if item.molecular and allele_gene(item.molecular) in ALLELE_LEVEL_GENES:
-            # "DP23 (DPB1*23:01)": the allele is the exact target.
+        if bead_name_allele(item.specificity) and item.molecular in (
+                "", bead_name_allele(item.specificity)):
+            # Keep the bead NAME ("Cw17"): typed back in, it still means that
+            # one bead allele, whereas "C*17:02" would be read as serology.
+            targets, failed = [item.specificity], []
+        elif item.molecular and (allele_gene(item.molecular) in ALLELE_LEVEL_GENES
+                                 or bead_name_allele(item.specificity)):
+            # "DP4 (DPB1*04:01)": the allele is the exact target. The report's
+            # own molecular name wins over the bead-name table.
             targets, failed = [item.molecular], []
         else:
             targets, failed = antibody_targets(item.specificity)

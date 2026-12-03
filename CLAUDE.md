@@ -106,8 +106,19 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - A molecular name (same cell "B52 (B*52:01:01)", either order, or a
   "Molecular" column) is kept at 2 fields and shown as "B52 (B*52:01)".
   Class I/DR/DQ still crossmatch on the serology; DQA1/DPA1/DPB1 use the allele.
-- LIS shorthand "DP23" / "DQA5" (`allele_level_shorthand`) is read as
-  DPB1*23 / DQA1*05 at 1 field until a molecular name is given (may over-call).
+- Vendor bead NAMES (`DEFAULT_BEAD_NAMES`, `set_bead_names`): One Lambda
+  labels some beads with serology-like names that are ONE allele — Cw17 is
+  the C*17:02 bead, DP23 is DPB1*23:01 (lab-confirmed). They are matched
+  allele to allele, never through serology: IMGT reads C*17:01 as Cw17 too,
+  and the bead does not test it. A serology-only donor entry ("Cw17") cannot
+  rule the allele out, so it counts as a hit. The lab edits the table per
+  session in the sidebar; the report's own molecular name wins over it.
+- A DP/DQA name NOT in that table ("DP4", "DQA5", `allele_level_shorthand`)
+  is read at 1 field (DPB1*04, DQA1*05) — may over-call, never under-call.
+- Demo values: loading any file clears the inputs still holding the built-in
+  examples (`apply_input`), and Step 2 warns while any example remains. An
+  example antibody beside a real typing would show a DSA of no patient.
+- Escape "*" (`md_safe`) in any Markdown message listing alleles.
 
 ## Typing reports (`read_typing_pdf`, `parse_typing_report`)
 - Tried in order: LAB TABLE (locus-header grid, cells "*02:01:01 (A2)"; only

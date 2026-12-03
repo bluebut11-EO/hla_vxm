@@ -66,7 +66,7 @@ def test_both_classes_are_read():
 def test_positives_only_and_nothing_vanishes():
     report = read(lis_pdf())
     assert [(a.label, a.mfi) for a in report.antibodies] == [
-        ("Cw5", 4005), ("DR13", 5747), ("B52", 3431), ("DP23", 3666)]
+        ("Cw5", 4005), ("DR13", 5747), ("B52", 3431), ("DP23 (DPB1*23:01)", 3666)]
     assert len(report.skipped) == 5              # every negative is accounted for
 
 
@@ -85,22 +85,81 @@ def test_molecular_column_beside_the_serology():
 
 
 def test_dp_shorthand_reaches_the_donor_allele():
-    # LIS "DP23" names the DPB1*23:01 bead; it must not match nothing.
-    assert v.allele_level_shorthand("DP23") == "DPB1*23"
+    # A DP name NOT in the bead-name table is read at 1 field, never as nothing.
+    assert v.allele_level_shorthand("DP4") == "DPB1*04"
     assert v.allele_level_shorthand("DQA5") == "DQA1*05"
     assert v.allele_level_shorthand("DR13") is None
-    res = v.virtual_crossmatch(v.Donor("D", ["DPB1*23:01"]),
-                               v.Recipient("R", [v.AntibodyResult("DP23", 3666)]))
+    res = v.virtual_crossmatch(v.Donor("D", ["DPB1*04:02"]),
+                               v.Recipient("R", [v.AntibodyResult("DP4", 3666)]))
     assert res.result == "POSITIVE"
     assert res.hits[0].match_level == "allele"
 
 
-def test_dp_with_molecular_name_targets_that_allele_only():
-    report = read(lis_pdf([], [("DP23 (DPB1*23:01)", "3666")]))
+@pytest.fixture
+def default_bead_names():
+    yield
+    v.set_bead_names(v.DEFAULT_BEAD_NAMES)
+
+
+def test_one_lambda_bead_names_are_alleles_not_serology(default_bead_names):
+    # "Cw17" is the C*17:02 bead and "DP23" the DPB1*23:01 bead.
+    report = read(lis_pdf([("Cw17", "4100")], [("DP23", "3666")]))
+    assert [a.label for a in report.antibodies] == ["Cw17 (C*17:02)", "DP23 (DPB1*23:01)"]
     antibodies, unconverted = v.antibodies_for_crossmatch(report)
-    assert [a.specificity for a in antibodies] == ["DPB1*23:01"]
+    assert [a.specificity for a in antibodies] == ["Cw17", "DP23"]   # the bead names
     assert unconverted == []
-    other = v.virtual_crossmatch(v.Donor("D", ["DPB1*23:02"]), v.Recipient("R", antibodies))
+
+    hit = v.virtual_crossmatch(v.Donor("D", ["C*17:02", "DPB1*04:01"]),
+                               v.Recipient("R", antibodies))
+    assert hit.result == "POSITIVE" and hit.hits[0].match_level == "allele"
+    miss = v.virtual_crossmatch(v.Donor("D", ["C*17:01", "DPB1*23:02"]),
+                                v.Recipient("R", antibodies))
+    assert miss.result == "NEGATIVE"         # the exact bead allele only
+
+
+def test_bead_name_is_not_serology_even_with_imgt(default_bead_names, tmp_path):
+    # IMGT reads C*17:01 as Cw17. The Cw17 bead is C*17:02 and must not
+    # flag a C*17:01 donor through that serology.
+    pytest.importorskip("hla_sero")
+    head = "# version: IPD-IMGT/HLA 9.99.0\n"
+    (tmp_path / "rel_dna_ser.txt").write_text(head + "C*;17:01:01:01;17;;;;17\n"
+                                              "C*;17:02:01;;;17;;\n")
+    (tmp_path / "rel_ser_ser.txt").write_text(head + "Cw;17;;\n")
+    for name in ("hla_nom_g.txt", "hla_nom_p.txt"):
+        (tmp_path / name).write_text(head)
+    v.use_imgt_serology(folder=str(tmp_path))
+    try:
+        assert v.allele_to_serology("C*17:01").antigen == "Cw17"
+        bead = v.Recipient("R", [v.AntibodyResult("Cw17", 5000)])
+        assert v.virtual_crossmatch(v.Donor("D", ["C*17:01"]), bead).result == "NEGATIVE"
+        assert v.virtual_crossmatch(v.Donor("D", ["C*17:02"]), bead).result == "POSITIVE"
+        # serology-only donor: cannot rule the bead allele out
+        assert v.virtual_crossmatch(v.Donor("D", ["Cw17"]), bead).result == "POSITIVE"
+    finally:
+        v.use_builtin_serology()
+
+
+def test_typed_bead_name_means_the_same_bead(default_bead_names):
+    res = v.virtual_crossmatch(v.Donor("D", ["C*17:02"]),
+                               v.Recipient("R", [v.AntibodyResult("Cw17", 5000)]))
+    assert res.result == "POSITIVE"
+
+
+def test_lab_can_edit_the_bead_name_table(default_bead_names):
+    names, bad = v.parse_bead_names("Cw17 = C*17:02\nDP28 = DPB1*28:01\nnonsense")
+    assert names == {"Cw17": "C*17:02", "DP28": "DPB1*28:01"} and bad == ["nonsense"]
+    v.set_bead_names(names)
+    assert v.bead_name_allele("dp28") == "DPB1*28:01"
+    assert v.bead_name_allele("DP23") is None     # removed from the table
+    assert v.antibody_targets("DP23") == (["DPB1*23"], [])
+
+
+def test_dp_with_molecular_name_targets_that_allele_only():
+    report = read(lis_pdf([], [("DP4 (DPB1*04:01)", "3666")]))
+    antibodies, unconverted = v.antibodies_for_crossmatch(report)
+    assert [a.specificity for a in antibodies] == ["DPB1*04:01"]
+    assert unconverted == []
+    other = v.virtual_crossmatch(v.Donor("D", ["DPB1*04:02"]), v.Recipient("R", antibodies))
     assert other.result == "NEGATIVE"
 
 
