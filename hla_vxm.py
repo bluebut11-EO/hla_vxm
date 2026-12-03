@@ -309,6 +309,73 @@ def use_imgt_serology(release: str | None = None, *,
     return _serology.name
 
 
+# The four IPD-IMGT/HLA WMDA files hla-sero reads (hla_sero.wmda.FILES).
+WMDA_FILES = ("rel_dna_ser.txt", "rel_ser_ser.txt", "hla_nom_g.txt", "hla_nom_p.txt")
+
+
+def wmda_files_from_uploads(uploads: list[tuple[str, bytes]]) -> dict[str, bytes]:
+    """Uploaded files (loose, or inside a .zip) -> {WMDA file name: bytes}.
+
+    Matching is by base name, so a zip of the whole release folder works.
+    Anything that is not one of WMDA_FILES is ignored.
+    """
+    import zipfile
+    found: dict[str, bytes] = {}
+    for name, data in uploads:
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for member in archive.namelist():
+                    base = member.rsplit("/", 1)[-1]
+                    if base in WMDA_FILES:
+                        found[base] = archive.read(member)
+        elif name.rsplit("/", 1)[-1] in WMDA_FILES:
+            found[name.rsplit("/", 1)[-1]] = data
+    return found
+
+
+def use_imgt_files(files: dict[str, bytes]) -> str:
+    """Switch to IPD-IMGT/HLA serology read from UPLOADED WMDA files.
+
+    For a lab that keeps its own validated release (or works offline, as a
+    desktop install will). These are public reference files, not patient
+    data: they are written to a temporary folder only because hla-sero reads
+    from a folder, and the folder is deleted as soon as they are loaded.
+    The same content is loaded once (cached by its hash).
+    """
+    import hashlib
+    import tempfile
+    global _serology
+    missing = [name for name in WMDA_FILES if name not in files]
+    if missing:
+        raise SerologyUnavailable("missing WMDA file(s): " + ", ".join(missing))
+    try:
+        from hla_sero import wmda
+    except ImportError as exc:
+        raise SerologyUnavailable(
+            "hla-serologic-converter is not installed "
+            "(pip install -r requirements.txt)") from exc
+
+    digest = hashlib.sha256()
+    for name in WMDA_FILES:
+        digest.update(files[name])
+    key = "upload:" + digest.hexdigest()
+    if key not in _imgt_loaded:
+        with tempfile.TemporaryDirectory(prefix="hla_vxm_wmda_") as folder:
+            for name in WMDA_FILES:
+                with open(f"{folder}/{name}", "wb") as fh:
+                    fh.write(files[name])
+            try:
+                db = wmda.load(folder)
+            except (OSError, ValueError, IndexError) as exc:
+                raise SerologyUnavailable(
+                    f"could not read the uploaded WMDA files ({exc})") from exc
+        backend = ImgtSerology(db)
+        backend.name = f"IPD-IMGT/HLA {db.version} (uploaded WMDA files)"
+        _imgt_loaded[key] = backend
+    _serology = _imgt_loaded[key]
+    return _serology.name
+
+
 # A typing entry that is already serologic, as UNet reports class I/II
 # ("A11", "Cw12", "DR52", "DQ2"). Prefix -> the label both sources use.
 _SEROLOGY_ENTRY_RE = re.compile(r"^(?:HLA-)?(CW|C|DR|DQ|DP|A|B)(\d{1,4})$", re.IGNORECASE)
@@ -898,18 +965,27 @@ def eplet_risk(locus: str, n_mismatches: int) -> str:
     return "intermediate"
 
 
-def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
+def eplet_mismatch(donor: Donor, recipient: Recipient,
+                   table: dict[str, frozenset[str]] | None = None) -> EpletMismatchResult:
     """Per-locus antigen vs eplet mismatch, HLAMatchmaker style.
+
+    table: allele -> eplets, e.g. the lab's Eplet Registry table
+    (parse_eplet_table). Default: the illustrative EPLETS demo table.
 
     Unmapped alleles never silently pass: if the recipient has an unmapped
     allele of a class, that class's "self" eplet set is incomplete (we might
     overcount); if the donor has one at a locus, we might undercount. Either
     way the affected loci are reported as "indeterminate".
     """
+    source = EPLETS if table is None else table
+
+    def lookup(allele: str) -> frozenset[str] | None:
+        return eplets_of(allele, source)
+
     donor_alleles = [normalize_allele(a) for a in donor.alleles]
     recip_alleles = [normalize_allele(a) for a in recipient.alleles]
     unmapped = [a for a in dict.fromkeys(donor_alleles + recip_alleles)
-                if a not in EPLETS]
+                if lookup(a) is None]
 
     # Recipient "self" eplets, pooled per HLA class.
     self_eplets: dict[str, set[str]] = {"I": set(), "II": set()}
@@ -919,8 +995,8 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
         locus = allele_locus(a)
         if locus is None:
             continue
-        if a in EPLETS:
-            self_eplets[_hla_class(locus)] |= EPLETS[a]
+        if lookup(a) is not None:
+            self_eplets[_hla_class(locus)] |= lookup(a)
         else:
             recip_unmapped_class.add(_hla_class(locus))
         antigen = allele_to_serology(a).antigen
@@ -945,11 +1021,11 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
 
         donor_eplets: set[str] = set()
         for a in alleles:
-            donor_eplets |= EPLETS.get(a, frozenset())
+            donor_eplets |= lookup(a) or frozenset()
         mismatched = sorted(donor_eplets - self_eplets[cls])
 
         incomplete = (cls in recip_unmapped_class
-                      or any(a not in EPLETS for a in alleles))
+                      or any(lookup(a) is None for a in alleles))
         risk = "indeterminate" if incomplete else eplet_risk(locus, len(mismatched))
         loci.append(LocusEpletResult(locus, antigen_mm, mismatched, risk))
 
@@ -2632,6 +2708,306 @@ def format_eplet_report(res: EpletMismatchResult) -> str:
     out.append(" Eplet tables and cut-offs are ILLUSTRATIVE, not the Eplet Registry.")
     out.append(line)
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 4c. Exportable report (PDF / XML)
+# ---------------------------------------------------------------------------
+# One structured report, two writers. The report carries the analysis only:
+# settings, typings, antibodies, results, interpretation and the reviewer's
+# comment. It never carries a patient identifier (the engine never sees one),
+# so an exported file is as de-identified as the inputs it was built from.
+
+REPORT_DISCLAIMER = (
+    "Virtual crossmatch prediction for review by qualified laboratory staff. "
+    "It does not replace a physical crossmatch where policy requires one, and "
+    "it is not a clinical decision. Patient identifiers are not included.")
+
+
+def crossmatch_verdict(result: CrossmatchResult) -> str:
+    """POSITIVE, INDETERMINATE or NEGATIVE.
+
+    Any DSA makes it POSITIVE. With no DSA, an unmapped donor allele means
+    part of the donor type was never compared, so the honest call is
+    INDETERMINATE, never a green NEGATIVE.
+    """
+    if result.result == "POSITIVE":
+        return "POSITIVE"
+    return "INDETERMINATE" if result.unmapped_alleles else "NEGATIVE"
+
+
+VERDICT_TEXT = {
+    "POSITIVE": "Predicted incompatible: donor-specific antibody above the cutoff",
+    "INDETERMINATE": "Part of the donor typing could not be converted to "
+                     "serologic antigens, so compatibility cannot be predicted",
+    "NEGATIVE": "Predicted compatible: no donor-specific antibody above the cutoff",
+}
+
+
+@dataclass
+class ReportSection:
+    key: str                       # XML element id, e.g. "dsa"
+    title: str
+    columns: list[str] = field(default_factory=list)
+    rows: list[list[str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class VxmReport:
+    generated: str                 # ISO 8601, local time
+    verdict: str
+    verdict_text: str
+    settings: list[tuple[str, str]]
+    sections: list[ReportSection]
+    interpretation: list[str]
+    comments: str = ""
+    disclaimer: str = REPORT_DISCLAIMER
+
+
+def build_report(*,
+                 result: CrossmatchResult,
+                 settings: list[tuple[str, str]],
+                 donor_typing: list[str],
+                 recipient_typing: list[str],
+                 antibodies: list[AntibodyResult],
+                 mfi_cutoff: int,
+                 score: MatchScore | None = None,
+                 transplant: str = "solid_organ",
+                 haplotypes: HaplotypeAssessment | None = None,
+                 trace: list[TypingTrace] | None = None,
+                 eplets: EpletMismatchResult | None = None,
+                 antibody_eplets: EpletAnalysis | None = None,
+                 interpretation: list[str] | None = None,
+                 comments: str = "",
+                 generated: str | None = None) -> VxmReport:
+    """Collect one analysis into a VxmReport for report_to_xml / report_to_pdf."""
+    from datetime import datetime
+    verdict = crossmatch_verdict(result)
+    sections: list[ReportSection] = []
+
+    def typing_rows(entries: list[str]) -> list[list[str]]:
+        rows = []
+        for entry in entries:
+            call = allele_to_serology(entry)
+            rows.append([entry, call.antigen or "-", call.broad or "", call.status])
+        return rows
+
+    sections.append(ReportSection(
+        "donor_typing", "Donor HLA typing",
+        ["Typing", "Serology", "Broad", "Status"], typing_rows(donor_typing)))
+    if recipient_typing:
+        sections.append(ReportSection(
+            "recipient_typing", "Recipient HLA typing",
+            ["Typing", "Serology", "Broad", "Status"], typing_rows(recipient_typing)))
+
+    sections.append(ReportSection(
+        "antibodies", f"Recipient antibodies (unacceptable at MFI >= {mfi_cutoff})",
+        ["Specificity", "MFI", "Unacceptable"],
+        [[vendor_name(a.specificity), str(a.mfi), "yes" if a.mfi >= mfi_cutoff else ""]
+         for a in sorted(antibodies, key=lambda a: -a.mfi)]))
+
+    dsa = ReportSection(
+        "dsa", "Donor-specific antibodies",
+        ["Donor antigen", "Antibody", "MFI", "Match"],
+        [[h.donor_antigen, "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
+          str(h.mfi), h.match_level] for h in result.hits])
+    if not result.hits:
+        dsa.notes.append("No donor-specific antibody above the cutoff.")
+    if result.unmapped_alleles:
+        dsa.notes.append("Unmapped donor typing (indeterminate): "
+                         + ", ".join(result.unmapped_alleles))
+    dsa.notes.extend(result.serology_notes)
+    dsa.notes.append(f"Serology source: {result.serology_source}")
+    sections.append(dsa)
+
+    if trace:
+        outside = [t for t in trace if t.outside]
+        section = ReportSection(
+            "typing_trace", "Typing outside the G code -> serology path",
+            ["Typing", "Reason", "Comparison path", "Looked up", "Antibodies"])
+        for t in outside:
+            for p in t.paths or [None]:
+                section.rows.append([
+                    t.entry, t.reason,
+                    p.route if p else "-", p.via if p else "",
+                    ", ".join(p.antibodies) if p and p.antibodies else "none"])
+        if not outside:
+            section.notes.append("Every donor typing followed the G code -> "
+                                 "serology -> antibody path.")
+        elif any(p.antibodies for t in outside for p in t.paths):
+            section.notes.append("A path that reaches an antibody is a lead for "
+                                 "review, not a call: the entry stays indeterminate.")
+        sections.append(section)
+
+    if score is not None and score.scored:
+        if transplant == "hsct":
+            title = (f"Allele match grade {score.label} (GvH {score.gvh_mismatches}, "
+                     f"HvG {score.hvg_mismatches})")
+        else:
+            title = (f"Antigen mismatches {score.hvg_mismatches}/"
+                     f"{2 * len(score.scored)} (donor antigens the recipient lacks)")
+        section = ReportSection(
+            "match", title,
+            ["Locus", "Recipient", "Donor", "Shared", "HvG", "GvH", "Direction"],
+            [[c.gene, " / ".join(c.recipient) or "-", " / ".join(c.donor) or "-",
+              " / ".join(c.shared) or "-", ", ".join(c.hvg) or "-",
+              ", ".join(c.gvh) or "-", c.direction] for c in score.comparisons])
+        if score.untyped:
+            section.notes.append("Not typed in both parties: " + ", ".join(score.untyped))
+        if haplotypes and haplotypes.summary:
+            section.notes.append(haplotypes.summary)
+        sections.append(section)
+
+    if eplets is not None:
+        section = ReportSection(
+            "eplet_mismatch", "Antigen vs eplet mismatch (HLAMatchmaker principle)",
+            ["Locus", "Antigen MM", "Eplet MM", "Risk", "Mismatched eplets"],
+            [[r.locus, str(r.antigen_mismatches), str(r.eplet_mismatches), r.risk,
+              ", ".join(r.mismatched_eplets) or "-"] for r in eplets.loci])
+        if eplets.unmapped_alleles:
+            section.notes.append("No eplet data (indeterminate): "
+                                 + ", ".join(eplets.unmapped_alleles))
+        section.notes.append("Eplet table and risk cut-offs as configured; the "
+                             "built-in ones are illustrative.")
+        sections.append(section)
+
+    if antibody_eplets is not None:
+        section = ReportSection(
+            "antibody_eplets", "Antibody epitope (eplet) analysis",
+            ["Eplet", "Class", "Explains", "Positive beads", "Also on negative beads"],
+            [[c.eplet, c.hla_class, "yes" if c.explains else "",
+              ", ".join(c.positive_beads), ", ".join(c.negative_beads) or "-"]
+             for c in antibody_eplets.candidates if c.consistent])
+        if antibody_eplets.unexplained:
+            section.notes.append("Positive beads not explained: "
+                                 + ", ".join(antibody_eplets.unexplained))
+        for allele, eplet, beads in antibody_eplets.donor_hits:
+            section.notes.append(f"Donor {allele} carries {eplet} "
+                                 f"(positive beads {', '.join(beads)})")
+        section.notes.append("Interpretation aid for review, not a call.")
+        sections.append(section)
+
+    return VxmReport(
+        generated=generated or datetime.now().astimezone().isoformat(timespec="seconds"),
+        verdict=verdict,
+        verdict_text=VERDICT_TEXT[verdict],
+        settings=list(settings),
+        sections=sections,
+        interpretation=list(interpretation or []),
+        comments=comments.strip())
+
+
+def report_to_xml(report: VxmReport) -> bytes:
+    """The report as UTF-8 XML, for an LIS or a records system."""
+    import xml.etree.ElementTree as ET
+    root = ET.Element("virtualCrossmatchReport",
+                      {"generated": report.generated, "schemaVersion": "1"})
+    settings = ET.SubElement(root, "settings")
+    for name, value in report.settings:
+        ET.SubElement(settings, "setting", {"name": name}).text = value
+    ET.SubElement(root, "verdict", {"result": report.verdict}).text = report.verdict_text
+    for section in report.sections:
+        node = ET.SubElement(root, "section", {"id": section.key, "title": section.title})
+        for row in section.rows:
+            row_node = ET.SubElement(node, "row")
+            for column, value in zip(section.columns, row):
+                ET.SubElement(row_node, "field", {"name": column}).text = value
+        for note in section.notes:
+            ET.SubElement(node, "note").text = note
+    interpretation = ET.SubElement(root, "interpretation")
+    for line in report.interpretation:
+        ET.SubElement(interpretation, "line").text = line
+    ET.SubElement(root, "comments").text = report.comments
+    ET.SubElement(root, "disclaimer").text = report.disclaimer
+    ET.indent(root)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+_VERDICT_COLOURS = {"POSITIVE": "#b3261e", "INDETERMINATE": "#9a6700",
+                    "NEGATIVE": "#1e7a46"}
+
+
+def report_to_pdf(report: VxmReport) -> bytes:
+    """The report as an A4 PDF (needs reportlab), built in memory."""
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (KeepTogether, Paragraph, SimpleDocTemplate,
+                                        Spacer, Table, TableStyle)
+    except ImportError as exc:
+        raise RuntimeError("PDF export needs reportlab (pip install reportlab)") from exc
+    from xml.sax.saxutils import escape
+
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9, leading=12)
+    cell = ParagraphStyle("cell", parent=body, fontSize=8, leading=10)
+    head = ParagraphStyle("head", parent=cell, fontName="Helvetica-Bold")
+    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=12,
+                        spaceBefore=10, spaceAfter=4)
+    colour = colors.HexColor(_VERDICT_COLOURS[report.verdict])
+    verdict = ParagraphStyle("verdict", parent=body, fontSize=18, leading=22,
+                             textColor=colour, fontName="Helvetica-Bold")
+
+    def p(text: str, style=body) -> Paragraph:
+        return Paragraph(escape(text), style)
+
+    def grid(columns: list[str], rows: list[list[str]], widths=None) -> Table:
+        data = [[p(c, head) for c in columns]] + [[p(v, cell) for v in r] for r in rows]
+        table = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
+        table.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eeeeee")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+        return table
+
+    width = A4[0] - 30 * mm
+    story = [Paragraph("HLA Virtual Crossmatch Report", styles["Title"]),
+             p(f"Generated {report.generated}"), Spacer(1, 6)]
+    banner = Table([[Paragraph(escape(report.verdict), verdict)],
+                    [p(report.verdict_text)]], colWidths=[width])
+    banner.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 1.5, colour),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+    story += [banner, Paragraph("Settings", h2),
+              grid(["Setting", "Value"], [list(s) for s in report.settings],
+                   [width * 0.35, width * 0.65])]
+    for section in report.sections:
+        block = [Paragraph(escape(section.title), h2)]
+        if section.rows:
+            block.append(grid(section.columns, section.rows,
+                              [width / len(section.columns)] * len(section.columns)))
+        block += [p("- " + note, cell) for note in section.notes]
+        # A title is never left alone at the foot of a page.
+        story.append(KeepTogether(block[:2]))
+        story += block[2:]
+    story.append(Paragraph("Interpretation", h2))
+    story += [p("- " + line) for line in report.interpretation] or [p("-")]
+    story.append(Paragraph("Reviewer comments", h2))
+    story.append(p(report.comments or "None."))
+    story += [Spacer(1, 10), p(report.disclaimer, cell)]
+
+    def footer(canvas, doc) -> None:
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#666666"))
+        canvas.drawString(15 * mm, 9 * mm, f"HLA virtual crossmatch - {report.verdict}"
+                          f" - generated {report.generated}")
+        canvas.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
+        canvas.restoreState()
+
+    buffer = io.BytesIO()
+    SimpleDocTemplate(buffer, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
+                      topMargin=15 * mm, bottomMargin=17 * mm,
+                      title="HLA Virtual Crossmatch Report").build(
+        story, onFirstPage=footer, onLaterPages=footer)
+    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------

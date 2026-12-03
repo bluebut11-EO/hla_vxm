@@ -19,7 +19,24 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   unacceptable-antigen derivation, broad/split-aware crossmatch, report formatting.
 - `app.py` — the Streamlit UI. It only builds the screen; it imports all logic
   from `hla_vxm.py`. Keep this engine/UI separation intact.
-- `requirements.txt` — dependencies (streamlit).
+- `requirements.txt` — dependencies (streamlit, openpyxl, pdfplumber,
+  reportlab, hla-serologic-converter).
+
+## App layout (`app.py`)
+- Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
+  cutoff, DQ/DP mode, positives only), and the active reference data.
+- A status strip (Data -> Review -> Result -> Report) above five tabs:
+  ① Data (identifiers, typing files, antibody report, Luminex raw),
+  ② Review (the three input boxes, typing comparison),
+  ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
+  Match grade / Eplets), ④ Interpretation & export (interpretation, lab
+  comments, PDF + XML), ⚙ Reference data (IMGT WMDA, eplet table, lot file).
+- ⚙ Reference data is FILLED FIRST in code though shown last: every other
+  stage reads the serology source and tables it sets.
+- Results are recomputed on every change (`run_analysis`); there is no run
+  button, so nothing on screen can be stale.
+- "Use as … →" also stores the full bead panel (`panel`, negatives
+  included) for the antibody eplet analysis, from a report or Luminex raw.
 
 ## Domain logic (so edits stay correct)
 - A donor allele (e.g. `A*02:01`) maps to a serologic antigen (`A2`).
@@ -62,6 +79,10 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - hla-sero statuses: mapped -> used; assumed -> used + note; null -> no
   antigen + note; ambiguous / not-found / anything else -> indeterminate.
   DQA1/DPA1/DPB1 have no classical serology (see allele-level antibodies).
+- `use_imgt_files()` loads a lab's UPLOADED WMDA files (four files or a
+  zip of the release's wmda folder, `wmda_files_from_uploads`). They are
+  public reference files, not patient data; they sit in a temporary folder
+  only while hla-sero reads them. Cached by content hash.
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
 
 ## Antibody eplet analysis (`eplet_antibody_analysis`)
@@ -78,6 +99,17 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   are listed — a missing recipient allele means a self eplet could be
   proposed. Donor alleles carrying a consistent eplet are shown.
 - It is an interpretation aid for review, not a call; the UI says so.
+
+## Report export (`build_report`, `report_to_xml`, `report_to_pdf`)
+- One `VxmReport` (settings, typings + serology, antibodies, DSA, typing
+  trace, match grade, eplets, interpretation, reviewer comments,
+  disclaimer), two writers, built in memory for `st.download_button`.
+- `crossmatch_verdict`: POSITIVE (any DSA) / INDETERMINATE (no DSA but an
+  unmapped donor entry) / NEGATIVE. Never a green NEGATIVE over a gap.
+- NO patient identifiers in any export — the engine never receives them.
+  A report built while example inputs remain says so in its settings.
+- `eplet_mismatch(..., table)` uses the lab's eplet table when one is
+  loaded; otherwise the illustrative `EPLETS`, and the report says which.
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
