@@ -36,6 +36,19 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   no eplet data. The `EPLETS` table and `EPLET_HIGH_RISK_THRESHOLD` cut-offs are
   ILLUSTRATIVE teaching data, not the HLA Eplet Registry.
 
+## Serology source (`allele_to_serology`, `use_imgt_serology`)
+- Every allele -> antigen lookup goes through `allele_to_serology()`; never
+  read `SEROLOGIC_EQUIVALENTS` directly in new code.
+- Default is the built-in table (no network, no disk at import).
+  `use_imgt_serology()` switches to the companion project
+  hla-serologic-converter (`hla_sero`), which reads the installed
+  IPD-IMGT/HLA WMDA release. It never updates over the network unless
+  `update=True`.
+- hla-sero statuses: mapped -> used; assumed -> used + note; null -> no
+  antigen + note; ambiguous / not-found / anything else -> indeterminate.
+  DQA1/DPA1/DPB1 stay indeterminate (no classical serology).
+- `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
+
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
   lacks) matters, reported as an antigen mismatch count (ABDR 0-6).
