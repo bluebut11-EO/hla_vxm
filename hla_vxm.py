@@ -957,6 +957,205 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
 
 
 # ---------------------------------------------------------------------------
+# 3b2. Antibody epitope (eplet) analysis of a single-antigen-bead panel
+# ---------------------------------------------------------------------------
+#
+# Which eplets could the recipient's antibodies be aimed at? The
+# HLAMatchmaker antibody-analysis idea, on the whole bead panel:
+#
+#   candidate   an eplet on at least one POSITIVE bead and on none of the
+#               recipient's own alleles (an antibody is not made to self).
+#   consistent  every bead carrying it is positive. An eplet that also sits
+#               on negative beads cannot alone explain the reactivity.
+#   explained   the fewest consistent eplets that cover the positive beads
+#               (greedy set cover); positives left over are listed, never
+#               hidden: they may be allele-specific, or need a second eplet.
+#
+# It needs the FULL panel (negatives rule eplets out), each bead's exact
+# allele (molecular name; serology alone does not fix the eplets), and a real
+# eplet table (HLA Eplet Registry), supplied by the lab. Class I and class II
+# are analysed apart: their eplets are separate repertoires. The result is an
+# interpretation aid for review, not a call.
+
+EPLET_TOKEN_RE = re.compile(r"^[a-z]{0,4}\d{1,3}[A-Za-z]+\d*$")
+
+
+@dataclass
+class BeadReading:
+    label: str                 # as reported: "B52 (B*52:01)"
+    alleles: tuple[str, ...]   # bead allele(s); two chains for a DQ/DP bead
+    mfi: int
+    hla_class: str = ""        # "I" / "II"
+    eplets: frozenset[str] | None = None   # None: no eplet data
+
+
+@dataclass
+class EpletCandidate:
+    eplet: str
+    hla_class: str
+    positive_beads: list[str]
+    negative_beads: list[str]
+    min_mfi: int               # weakest positive bead carrying it
+    explains: bool = False     # chosen to explain the panel
+
+    @property
+    def consistent(self) -> bool:
+        return not self.negative_beads
+
+
+@dataclass
+class EpletAnalysis:
+    cutoff: int
+    candidates: list[EpletCandidate] = field(default_factory=list)
+    unexplained: list[str] = field(default_factory=list)    # positive beads
+    no_molecular: list[str] = field(default_factory=list)   # beads skipped
+    no_data: list[str] = field(default_factory=list)        # bead alleles without eplets
+    self_missing: list[str] = field(default_factory=list)   # recipient alleles w/o eplets
+    donor_hits: list[tuple[str, str, list[str]]] = field(default_factory=list)
+    donor_no_data: list[str] = field(default_factory=list)
+
+    @property
+    def explaining(self) -> list[EpletCandidate]:
+        return [c for c in self.candidates if c.explains]
+
+
+def _gene_class(allele: str) -> str:
+    return "I" if normalize_allele(allele).partition("*")[0] in ("A", "B", "C") else "II"
+
+
+def eplets_of(allele: str, table: dict[str, frozenset[str]]) -> frozenset[str] | None:
+    """An allele's eplets: exact name, then 2-field (G code read by its allele)."""
+    name = normalize_allele(allele)
+    for key in (name, two_field(name.rstrip("G")), two_field(name)):
+        if key in table:
+            return table[key]
+    return None
+
+
+def parse_eplet_table(rows: list[list[str]]) -> tuple[dict[str, frozenset[str]], list[str]]:
+    """Lab eplet table -> ({allele: eplets}, rows not understood).
+
+    Two layouts: one row per allele with its eplets in the next cell(s)
+    ("A*02:01 | 62GE 107W ..."), or one row per pair ("A*02:01 | 62GE").
+    A header row, if any, is skipped. Alleles are keyed at 2 fields.
+    """
+    table: dict[str, set[str]] = {}
+    bad: list[str] = []
+    for row in rows:
+        cells = [_cell(c) for c in row if _cell(c)]
+        if not cells:
+            continue
+        allele = normalize_allele(cells[0])
+        tokens = [t for c in cells[1:] for t in re.split(r"[\s,;]+", c) if t]
+        if not ALLELE_RE.fullmatch(allele):
+            if len(table) or not any(h in cells[0].lower() for h in ("allele", "hla")):
+                bad.append(" | ".join(cells))
+            continue
+        eplets = [t for t in tokens if EPLET_TOKEN_RE.match(t)]
+        if not eplets:
+            bad.append(" | ".join(cells))
+            continue
+        table.setdefault(two_field(allele), set()).update(eplets)
+    return {a: frozenset(e) for a, e in table.items()}, bad
+
+
+def beads_from_import(imported: "AntibodyImport") -> tuple[list[BeadReading], list[str]]:
+    """Every imported bead (positive or not) with its allele(s).
+
+    A bead without an allele name (vendor serology only) cannot be given
+    eplets; it is returned in the second list, not dropped.
+    """
+    beads: list[BeadReading] = []
+    skipped: list[str] = []
+    for item in imported.antibodies:
+        source = item.molecular or (item.specificity if "*" in item.specificity else "")
+        pair = heterodimer(source)
+        alleles = pair or tuple(normalize_allele(a) for a in ALLELE_RE.findall(source))
+        if not alleles:
+            skipped.append(item.label)
+            continue
+        beads.append(BeadReading(item.label, tuple(alleles), item.mfi))
+    return beads, skipped
+
+
+def eplet_antibody_analysis(beads: list[BeadReading],
+                            table: dict[str, frozenset[str]],
+                            recipient_alleles: list[str],
+                            mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                            donor_alleles: list[str] | None = None) -> EpletAnalysis:
+    """Candidate antibody eplets from a full SAB panel (see section notes)."""
+    result = EpletAnalysis(mfi_cutoff)
+
+    self_eplets: set[str] = set()
+    for allele in recipient_alleles:
+        if "*" not in allele:
+            continue
+        eplets = eplets_of(allele, table)
+        if eplets is None:
+            result.self_missing.append(normalize_allele(allele))
+        else:
+            self_eplets |= eplets
+
+    usable: list[BeadReading] = []
+    for bead in beads:
+        sets = [eplets_of(a, table) for a in bead.alleles]
+        if any(e is None for e in sets):
+            result.no_data.append(bead.label)
+            continue
+        bead.eplets = frozenset().union(*sets)
+        bead.hla_class = _gene_class(bead.alleles[0])
+        usable.append(bead)
+
+    for hla_class in ("I", "II"):
+        panel = [b for b in usable if b.hla_class == hla_class]
+        positive = [b for b in panel if b.mfi >= mfi_cutoff]
+        negative = [b for b in panel if b.mfi < mfi_cutoff]
+        found: dict[str, EpletCandidate] = {}
+        for bead in positive:
+            for eplet in bead.eplets - self_eplets:
+                cand = found.setdefault(eplet, EpletCandidate(
+                    eplet, hla_class, [], [], bead.mfi))
+                cand.positive_beads.append(bead.label)
+                cand.min_mfi = min(cand.min_mfi, bead.mfi)
+        for cand in found.values():
+            cand.negative_beads = [b.label for b in negative if cand.eplet in b.eplets]
+
+        # Fewest consistent eplets covering the positives (greedy set cover).
+        uncovered = {b.label for b in positive}
+        pool = [c for c in found.values() if c.consistent]
+        while uncovered:
+            best = max(pool, default=None, key=lambda c: (
+                len(uncovered & set(c.positive_beads)), len(c.positive_beads), c.min_mfi))
+            if best is None or not uncovered & set(best.positive_beads):
+                break
+            best.explains = True
+            uncovered -= set(best.positive_beads)
+            pool.remove(best)
+        result.unexplained += [b.label for b in positive if b.label in uncovered]
+        result.candidates += sorted(found.values(), key=lambda c: (
+            not c.explains, not c.consistent, -len(c.positive_beads), c.eplet))
+
+    # Donor: which antibody eplets does the donor carry?
+    if donor_alleles:
+        targets = {(c.hla_class, c.eplet): c for c in result.candidates if c.consistent}
+        for allele in donor_alleles:
+            if "*" not in allele:
+                result.donor_no_data.append(allele)       # serology: no eplets
+                continue
+            eplets = eplets_of(allele, table)
+            if eplets is None:
+                result.donor_no_data.append(normalize_allele(allele))
+                continue
+            klass = _gene_class(allele)
+            for eplet in sorted(eplets):
+                cand = targets.get((klass, eplet))
+                if cand:
+                    result.donor_hits.append(
+                        (normalize_allele(allele), eplet, cand.positive_beads))
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 3c. Donor/recipient typing comparison (match grade, direction, haplotypes)
 # ---------------------------------------------------------------------------
 #

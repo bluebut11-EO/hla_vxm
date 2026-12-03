@@ -42,6 +42,10 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     allele_level_shorthand,
     trace_typing,
     vendor_name,
+    EPLETS,
+    beads_from_import,
+    eplet_antibody_analysis,
+    parse_eplet_table,
     extract_alleles,
     read_typing_pdf,
     parse_typing_report,
@@ -641,6 +645,8 @@ with tab_ab:
     def parse_antibodies(rows):
         cutoff = mfi_cutoff if import_positives_only else None
         st.session_state["ab_import"] = ("ok", parse_antibody_table(rows, cutoff))
+        # The eplet analysis needs every bead, negatives included.
+        st.session_state["ab_full"] = parse_antibody_table(rows, None)
 
     state = import_file(ab_file, "ab_import", parse_antibodies, "_ab_sig")
     if state and state[0] == "error":
@@ -694,6 +700,36 @@ with tab_ab:
                                        key="apply_ab", type="primary"):
                 apply_input("antibody_text", "\n".join(
                     f"{a.specificity},{a.mfi}" for a in converted))
+
+    with st.expander("Eplet table — for the antibody epitope analysis"):
+        st.caption("Allele → eplets, from the HLA Eplet Registry, supplied by "
+                   "your laboratory (one row per allele: 'A*02:01 | 62GE 107W …', "
+                   "or one row per allele/eplet pair). Read in memory only.")
+        eplet_source = st.radio(
+            "Eplet table", ["none", "upload", "demo"], horizontal=True,
+            format_func={"none": "None", "upload": "Upload",
+                         "demo": "Illustrative demo (not for clinical use)"}.get,
+            key="eplet_source")
+        if eplet_source == "upload":
+            eplet_file = st.file_uploader("Eplet table file", type=UPLOAD_TYPES,
+                                          key="eplet_file")
+            if eplet_file is not None:
+                signature = (eplet_file.name, eplet_file.size)
+                if st.session_state.get("_eplet_sig") != signature:
+                    try:
+                        st.session_state["eplet_table"] = parse_eplet_table(
+                            read_rows(eplet_file))
+                    except ValueError as exc:
+                        st.session_state["eplet_table"] = ({}, [str(exc)])
+                    st.session_state["_eplet_sig"] = signature
+                table, bad = st.session_state["eplet_table"]
+                st.success(f"**{len(table)}** alleles with eplets read")
+                if bad:
+                    with st.expander(f"{len(bad)} rows not understood"):
+                        st.write("\n".join(f"- {md_safe(b)}" for b in bad[:200]))
+        elif eplet_source == "demo":
+            st.warning("The demo table is a small invented teaching set. It is not "
+                       "the Eplet Registry and must not be used for a patient.")
 
 with tab_raw:
     st.markdown("### Luminex raw export")
@@ -1082,6 +1118,64 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
             'Eplet tables and risk cut-offs here are illustrative teaching '
             'data, not the HLA Eplet Registry; real use requires registry data '
             'and locally validated thresholds.</p>', unsafe_allow_html=True)
+
+    # --- antibody epitope (eplet) analysis --------------------------------
+    st.markdown("#### Antibody epitope (eplet) analysis")
+    source = st.session_state.get("eplet_source", "none")
+    table = (EPLETS if source == "demo"
+             else st.session_state.get("eplet_table", ({}, []))[0] if source == "upload"
+             else {})
+    full = st.session_state.get("ab_full")
+    if not table:
+        st.info("Add an eplet table in Step 1 → Antibody results to analyse "
+                "which eplets the positive beads share.")
+    elif full is None or not full.antibodies:
+        st.info("Import the antibody result file (the full bead list, negatives "
+                "included) to run the eplet analysis.")
+    else:
+        beads, no_allele = beads_from_import(full)
+        ea = eplet_antibody_analysis(beads, table, recipient_alleles, mfi_cutoff,
+                                     alleles)
+        if source == "demo":
+            st.warning("Demo eplet table — illustrative only.")
+        shown = [c for c in ea.candidates if c.consistent] + \
+                [c for c in ea.candidates if not c.consistent]
+        if shown:
+            st.dataframe([{
+                "Eplet": c.eplet,
+                "Class": c.hla_class,
+                "Explains": "✓" if c.explains else "",
+                "Positive beads": f"{len(c.positive_beads)}: " + ", ".join(c.positive_beads),
+                "Also on negative beads": ", ".join(c.negative_beads) or "—",
+                "Weakest positive MFI": c.min_mfi,
+            } for c in shown], width="stretch", hide_index=True)
+        else:
+            st.info("No positive bead carries an eplet foreign to the recipient.")
+        if ea.unexplained:
+            st.warning("Positive beads no consistent eplet explains (allele-"
+                       "specific, or several eplets): "
+                       + md_safe(", ".join(ea.unexplained)))
+        if ea.donor_hits:
+            st.markdown("**Donor alleles carrying an antibody eplet**")
+            st.dataframe([{"Donor allele": a, "Eplet": e,
+                           "Seen on positive beads": ", ".join(b)}
+                          for a, e, b in ea.donor_hits],
+                         width="stretch", hide_index=True)
+        for label, items in (
+                ("Beads without an allele name (vendor serology only), not analysed",
+                 no_allele),
+                ("Bead alleles missing from the eplet table, not analysed", ea.no_data),
+                ("Recipient alleles missing from the table — their self eplets are "
+                 "unknown, so a self eplet could be proposed", ea.self_missing),
+                ("Donor entries without eplet data", ea.donor_no_data)):
+            if items:
+                st.caption(f"{label}: " + md_safe(", ".join(items)))
+        st.markdown(
+            '<p class="hint">Candidate = an eplet on a positive bead and on none of '
+            'the recipient\'s own alleles. ✓ marks the fewest eplets, carried only '
+            'by positive beads, that cover the positive panel. An eplet also on '
+            'negative beads cannot alone explain the reactivity. An interpretation '
+            'aid for review, not a call.</p>', unsafe_allow_html=True)
 
     # --- interpretation ---------------------------------------------------
     st.markdown("#### Interpretation")

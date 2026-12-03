@@ -64,6 +64,21 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   DQA1/DPA1/DPB1 have no classical serology (see allele-level antibodies).
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
 
+## Antibody eplet analysis (`eplet_antibody_analysis`)
+- Input: the FULL bead panel (negatives included; `ab_full` in the app),
+  each bead's allele (molecular name; a vendor-serology-only bead is listed,
+  not analysed), the recipient's typing, and an eplet table the LAB supplies
+  (`parse_eplet_table`; HLA Eplet Registry). Never bundle registry data; the
+  `EPLETS` demo table is labelled illustrative wherever it is offered.
+- Candidate eplet: on a positive bead and on NONE of the recipient's alleles.
+  Consistent: no negative bead carries it. "Explains": greedy set cover of
+  the positive beads by consistent eplets; leftover positives are listed.
+- Class I and class II are analysed apart. A DQ/DP bead's eplets are the
+  union of its two chains. Missing table entries (bead, recipient, donor)
+  are listed — a missing recipient allele means a self eplet could be
+  proposed. Donor alleles carrying a consistent eplet are shown.
+- It is an interpretation aid for review, not a call; the UI says so.
+
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
   lacks) matters, reported as an antigen mismatch count (ABDR 0-6).
