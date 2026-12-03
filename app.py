@@ -76,6 +76,15 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     use_builtin_serology,
     use_imgt_serology,
     use_imgt_files,
+    MacTable,
+    download_mac_table,
+    mac_table_from_upload,
+    use_mac_table,
+    mac_table,
+    typing_groups,
+    is_mac,
+    build_typing_report,
+    typing_report_to_pdf,
     wmda_files_from_uploads,
     WMDA_FILES,
     serology_source,
@@ -616,7 +625,7 @@ def hint(text: str) -> None:
 # ===========================================================================
 status_strip = st.container()
 tab_data, tab_review, tab_results, tab_report, tab_ref = st.tabs(
-    ["①  Data", "②  Review", "③  Results", "④  Interpretation & export",
+    ["①  Data", "②  Review", "③  Results", "④  Reports & export",
      "⚙  Reference data"])
 
 
@@ -741,6 +750,59 @@ def bead_lot_reference():
     return value
 
 
+@st.cache_data(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
+def nmdp_codes_download() -> MacTable:
+    """The current NMDP table, fetched at most once a day per server."""
+    return download_mac_table()
+
+
+def mac_reference() -> None:
+    st.markdown("#### NMDP allele codes — code → alleles")
+    hint("NMDP multiple allele codes (A*02:AB = A*02:01/02:02). NMDP adds codes "
+         "continuously and never changes an issued one, so an older table is "
+         "incomplete, not wrong: a newer code reads as unknown and is flagged.")
+    choice = st.radio(
+        "NMDP code table", ["download", "upload", "none"], horizontal=True,
+        key="mac_choice",
+        format_func={"download": "Latest from NMDP (refreshed daily)",
+                     "upload": "Upload numer.v3 (.zip / .txt)", "none": "None"}.get)
+    table = None
+    if choice == "download":
+        # A failure is remembered for the session, so reruns do not each wait
+        # for the network; "Retry" clears it.
+        failed = st.session_state.get("_mac_download_failed")
+        if not failed:
+            try:
+                table = nmdp_codes_download()
+            except Exception as exc:  # noqa: BLE001 — offline, blocked, server down
+                failed = st.session_state["_mac_download_failed"] = type(exc).__name__
+        if failed:
+            st.warning(f"Could not reach NMDP ({failed}). Upload the file instead "
+                       "(numer.v3.zip from NMDP's MAC page), or retry.")
+            if st.button("Retry download"):
+                st.session_state.pop("_mac_download_failed", None)
+                st.rerun()
+    elif choice == "upload":
+        upload = st.file_uploader("numer.v3.zip or numer.v3.txt", type=["zip", "txt"],
+                                  key="mac_file")
+        if upload is not None:
+            signature = (upload.name, upload.size)
+            if st.session_state.get("_mac_sig") != signature:
+                try:
+                    st.session_state["mac_upload"] = mac_table_from_upload(
+                        upload.name, upload.getvalue())
+                except Exception as exc:  # noqa: BLE001 — damaged file
+                    st.session_state["mac_upload"] = None
+                    st.error(f"Could not read the file: {exc}")
+                st.session_state["_mac_sig"] = signature
+            table = st.session_state.get("mac_upload")
+    use_mac_table(table)
+    if table and table.codes:
+        st.success(table.label)
+    elif choice != "none" and table is not None:
+        st.error("No codes found in that file.")
+
+
 with tab_ref:
     st.markdown("### Reference data")
     hint("Files the laboratory keeps and reuses from case to case. They are "
@@ -751,12 +813,16 @@ with tab_ref:
     with st.container(border=True):
         eplet_table, eplet_label = eplet_reference()
     with st.container(border=True):
+        mac_reference()
+    with st.container(border=True):
         bead_map = bead_lot_reference()
 
 with reference_status:
     st.markdown(
         f'<p class="ref"><b>Serology</b><br>{html.escape(serology_source())}</p>'
         f'<p class="ref"><b>Eplet table</b><br>{html.escape(eplet_label)}</p>'
+        f'<p class="ref"><b>NMDP codes</b><br>'
+        f'{f"{len(mac_table().codes):,} codes" if mac_table() else "none"}</p>'
         f'<p class="ref"><b>Bead lot</b><br>'
         f'{f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
         unsafe_allow_html=True)
@@ -966,6 +1032,84 @@ def clear_inputs() -> None:
     st.session_state.pop("panel", None)
 
 
+def convert_codes(key: str, target: str) -> None:
+    """Replace NMDP codes in one input box by their G or P code, where unique."""
+    out, kept = [], []
+    for entry in entries(key):
+        if is_mac(entry):
+            groups = typing_groups(entry)
+            code = groups.g_code if target == "G" else groups.p_code
+            out.append(code or entry)
+            if not code:
+                kept.append(entry)
+        else:
+            out.append(entry)
+    st.session_state[key] = "\n".join(out)
+    st.session_state["_convert_note"] = (target, kept)
+
+
+def groups_section() -> None:
+    st.markdown("### NMDP codes · G / P groups · ambiguity")
+    rows, ambiguous = [], []
+    for label, key in (("Donor", "donor_text"), ("Recipient", "recipient_text")):
+        for entry in entries(key):
+            g = typing_groups(entry)
+            rows.append({"Party": label, "Typing": entry, "Kind": g.kind,
+                         "G group": g.g_code or (f"{len(g.g_groups)} possible"
+                                                 if g.g_groups else "—"),
+                         "P group": " / ".join(g.p_groups) or "—",
+                         "Serology": "/".join(g.serology) or "—",
+                         "Ambiguous": "⚠" if g.ambiguous else "",
+                         "Note": g.note})
+            if g.ambiguous or is_mac(entry):
+                ambiguous.append((label, g))
+    if not rows:
+        st.caption("No typing yet.")
+        return
+    if mac_table() is None and any(is_mac(r["Typing"]) for r in rows):
+        st.warning("NMDP codes found, but no code table is loaded — choose one in "
+                   "⚙ Reference data.")
+    show_all = st.toggle("Show every typing (off: NMDP codes and ambiguous entries only)",
+                         key="gp_show_all")
+    shown = rows if show_all else [r for r in rows if r["Ambiguous"] or
+                                   is_mac(r["Typing"])]
+    if shown:
+        st.dataframe(shown, width="stretch", hide_index=True)
+    else:
+        st.caption("No NMDP codes or ambiguous entries. Turn on the switch to see "
+                   "every typing at G / P level.")
+    for label, g in ambiguous:
+        with st.expander(f"{label} {g.entry} — ambiguity list "
+                         f"({len(g.alleles) or len(g.g_groups)} alleles/groups)"):
+            if g.alleles:
+                st.markdown("**Alleles** " + md_safe(", ".join(g.alleles)))
+            st.markdown("**P groups** " + md_safe(", ".join(g.p_groups) or "—"))
+            st.markdown(f"**G groups ({len(g.g_groups)})** "
+                        + md_safe(", ".join(g.g_groups) or "—"))
+            st.markdown("**Serology** " + ("/".join(g.serology) or "—"))
+    if any(is_mac(r["Typing"]) for r in rows) and mac_table():
+        c1, c2, c3 = st.columns([2, 1.3, 1.3])
+        target = c1.radio("Convert NMDP codes to", ["P", "G"], horizontal=True,
+                          format_func={"P": "P code", "G": "G code"}.get,
+                          key="convert_target")
+        c2.button("Convert donor", on_click=convert_codes,
+                  args=("donor_text", target), width="stretch")
+        c3.button("Convert recipient", on_click=convert_codes,
+                  args=("recipient_text", target), width="stretch")
+    note = st.session_state.pop("_convert_note", None)
+    if note:
+        target, kept = note
+        if kept:
+            st.warning(f"Kept as NMDP code — more than one {target} group, so no "
+                       "single code exists: " + md_safe(", ".join(kept)))
+        else:
+            st.success(f"NMDP codes replaced by {target} codes.")
+    hint("G group: identical antigen-recognition domain at the nucleotide level; "
+         "P group: identical protein there. A 2-field allele spans several G groups "
+         "(resolution, not ambiguity). Ambiguous = more than one P group or antigen. "
+         "G / P need the IPD-IMGT/HLA serology source.")
+
+
 with tab_review:
     head, b1, b2 = st.columns([6, 1.3, 1.3])
     head.markdown("### Inputs used for the analysis")
@@ -1024,6 +1168,7 @@ with tab_review:
          f'{"allele (2-field)" if compare_level == "allele" else "antigen"} level. '
          'DQA1/DPA1/DPB1 have no serologic antigens; their antibodies are compared '
          'at the vendor\'s level.')
+    groups_section()
     hint("Results update automatically — open <b>③ Results</b>.")
 
 
@@ -1371,7 +1516,7 @@ def report_settings() -> list[tuple[str, str]]:
     return rows
 
 
-with tab_report:
+def crossmatch_report() -> None:
     if analysis is None:
         st.info(waiting_for)
     else:
@@ -1431,3 +1576,108 @@ with tab_report:
             with st.expander("Report settings"):
                 st.dataframe([{"Setting": k, "Value": v} for k, v in report.settings],
                              width="stretch", hide_index=True)
+
+
+ID_LABELS = dict(ID_FIELDS + (UNOS_FIELD,))
+
+
+def typing_report_tab() -> None:
+    hint("One person's HLA typing at allele, G group, P group and serologic level, "
+         "with NMDP codes expanded and an ambiguity list. For the recipient, the "
+         "positive antibody specificities and the cPRA are added.")
+    party = st.radio("Report for", ["Recipient", "Donor"], horizontal=True,
+                     key="typing_party")
+    slug = party.lower()
+    typed = entries(f"{slug}_text")
+    if not typed:
+        st.info(f"Enter or load the {slug}'s typing first (① Data or ② Review).")
+        return
+
+    left, right = st.columns([3, 2], gap="large")
+    with right:
+        st.markdown("#### Identification on the report")
+        ids = {k: v for k, v in identifiers(slug).items() if v.strip()}
+        include = st.checkbox(
+            "Print the identifiers typed in ① Data on this report",
+            key=f"typing_ids_{slug}",
+            help="Only what you typed in the Patient identifiers box; nothing is "
+                 "read from a file. They go into this PDF only — never the "
+                 "crossmatch export, the file name, a log or the disk.")
+        if include and not ids:
+            st.warning("No identifiers typed for the "
+                       f"{slug} yet (① Data → Patient identifiers).")
+        elif include:
+            st.caption("Will print: " + ", ".join(ID_LABELS[k] for k in ids))
+            st.warning("The downloaded PDF then holds patient information: "
+                       "handle it under your institution's policy.")
+        cpra, cpra_basis = None, ""
+        if party == "Recipient":
+            st.markdown("#### cPRA")
+            cpra = st.number_input(
+                "cPRA (%)", min_value=0.0, max_value=100.0, value=None, step=0.01,
+                format="%.2f", key="cpra_value",
+                help="Calculated outside this tool (e.g. the UNOS/OPTN cPRA "
+                     "calculator) from the unacceptable antigens below.")
+            cpra_basis = st.text_input(
+                "Basis", key="cpra_basis",
+                placeholder="e.g. OPTN cPRA calculator, entered 2026-12-03")
+            positives = [a for a in load_antibodies_from_csv(
+                "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
+                if a.mfi >= mfi_cutoff]
+            st.caption(f"Unacceptable antigens (MFI ≥ {mfi_cutoff}), to enter in "
+                       "the calculator:")
+            st.code(", ".join(vendor_name(a.specificity) for a in positives) or "none",
+                    language=None)
+        st.text_area("Comments", key=f"typing_comments_{slug}", height=90)
+
+    report = build_typing_report(
+        party, typed,
+        settings=[("Serology source", serology_source()),
+                  ("NMDP code table", mac_table().label if mac_table() else "none loaded")]
+        + ([("Donor type", "Deceased" if deceased_donor() else "Living")]
+           if party == "Donor" else [])
+        + ([("MFI cutoff", str(mfi_cutoff))] if party == "Recipient" else [])
+        + ([("Input data", "BUILT-IN EXAMPLE DATA")]
+           if any(st.session_state.get(k) == d and k in (f"{slug}_text", "antibody_text")
+                  for k, (_, d) in DEMO_INPUTS.items()) else []),
+        identification=[(ID_LABELS[k], v) for k, v in ids.items()] if include else None,
+        antibodies=(load_antibodies_from_csv(
+            "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
+            if party == "Recipient" else None),
+        mfi_cutoff=mfi_cutoff if party == "Recipient" else None,
+        cpra=cpra, cpra_basis=cpra_basis,
+        comments=st.session_state.get(f"typing_comments_{slug}", ""))
+
+    with left:
+        st.markdown(f"#### {party} typing — preview")
+        st.dataframe([{
+            "Locus": r.locus, "Typing": r.entry or "—", "G group": r.g_group,
+            "P group": r.p_group, "Serology": r.serology, "Note": r.note,
+        } for r in report.rows], width="stretch", hide_index=True,
+            height=min(38 + 35 * len(report.rows), 560))
+        for note in report.notes:
+            st.warning("Not in the table: " + md_safe(note))
+        if report.antibodies:
+            st.caption("Positive specificities: " + ", ".join(
+                f"{n} ({m})" for _, n, m in report.antibodies))
+        if report.ambiguities:
+            st.caption(f"Ambiguity list: {len(report.ambiguities)} entr(ies) — see "
+                       "② Review for the full lists.")
+    stamp = report.generated[:16].replace("-", "").replace(":", "").replace("T", "_")
+    with right:
+        try:
+            st.download_button("⬇  Download typing report (PDF)",
+                               typing_report_to_pdf(report),
+                               file_name=f"hla_typing_{slug}_{stamp}.pdf",
+                               mime="application/pdf", type="primary",
+                               width="stretch")
+        except RuntimeError as exc:
+            st.error(str(exc))
+
+
+with tab_report:
+    sub_xm, sub_typing = st.tabs(["Crossmatch report", "Typing report"])
+    with sub_xm:
+        crossmatch_report()
+    with sub_typing:
+        typing_report_tab()

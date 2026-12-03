@@ -406,7 +406,252 @@ def allele_to_serology(allele: str) -> SerologyCall:
         prefix = _SEROLOGY_PREFIXES[_SEROLOGY_ENTRY_RE.match(allele.strip()).group(1).upper()]
         return SerologyCall(antigen, antigen,
                             _serology.broad(prefix, antigen[len(prefix):]))
-    return _serology.call(normalize_allele(allele))
+    name = normalize_allele(allele)
+    if is_mac(name):
+        return _mac_serology(name)
+    return _serology.call(name)
+
+
+# ---------------------------------------------------------------------------
+# 1b. NMDP allele codes (MAC) and G / P groups
+# ---------------------------------------------------------------------------
+# An NMDP multiple allele code stands for a list of alleles: "A*02:AB" is
+# A*02:01 or A*02:02. NMDP publishes the code table (numer.v3.txt, zipped)
+# and ADDS codes continuously; a code's meaning never changes once issued,
+# so an older table is never wrong, only incomplete (a new code reads as
+# unknown). The table is a public reference file, loaded explicitly: by
+# download_mac_table() (network) or from an uploaded copy.
+
+NMDP_MAC_URL = "https://hml.nmdp.org/mac/files/numer.v3.zip"
+MAC_RE = re.compile(r"^(?:HLA-)?([A-Z]+\d?)\*(\d{2,3}):([A-Z]{2,5})$", re.IGNORECASE)
+_MAC_LINE_RE = re.compile(r"^\*?\s*([A-Z]{2,5})\s+([0-9:/A-Z]*\d[0-9:/A-Z]*)\s*$")
+
+
+@dataclass
+class MacTable:
+    codes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    updated: str = ""              # the file's "LAST UPDATED" line, if any
+    source: str = ""
+
+    @property
+    def label(self) -> str:
+        when = f", updated {self.updated}" if self.updated else ""
+        return f"NMDP codes: {len(self.codes):,}{when} ({self.source})"
+
+
+def parse_mac_table(text: str, source: str = "file") -> MacTable:
+    """numer.v3.txt -> MacTable. Lines: [*] CODE SUBTYPES ("AB  01/02")."""
+    table = MacTable(source=source)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.upper().startswith("LAST UPDATED"):
+            table.updated = line.split(":", 1)[-1].strip()
+            continue
+        match = _MAC_LINE_RE.match(line.replace("\t", " "))
+        if match:
+            table.codes[match.group(1).upper()] = tuple(
+                s for s in match.group(2).split("/") if s)
+    return table
+
+
+def mac_table_from_upload(name: str, data: bytes, source: str = "uploaded") -> MacTable:
+    """An uploaded numer.v3.txt, or the zip NMDP distributes."""
+    if name.lower().endswith(".zip"):
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            member = next((m for m in archive.namelist() if m.lower().endswith(".txt")), None)
+            if member is None:
+                raise ValueError("no .txt file in the zip")
+            data = archive.read(member)
+    return parse_mac_table(data.decode("utf-8", errors="replace"), source)
+
+
+def download_mac_table(url: str = NMDP_MAC_URL, timeout: float = 15) -> MacTable:
+    """Fetch the current NMDP code table. Network: call it explicitly."""
+    from urllib.request import urlopen
+    with urlopen(url, timeout=timeout) as response:      # noqa: S310 — fixed https URL
+        data = response.read()
+    return mac_table_from_upload(url.rsplit("/", 1)[-1], data, "NMDP download")
+
+
+def is_mac(entry: str) -> bool:
+    """An NMDP code ("A*02:AB"). "XX" (the whole family) is read by hla-sero."""
+    match = MAC_RE.match(entry.strip())
+    return bool(match) and match.group(3).upper() != "XX"
+
+
+def expand_mac(entry: str, table: MacTable) -> list[str] | None:
+    """'A*02:AB' -> ['A*02:01', 'A*02:02']; None if the code is unknown.
+
+    A subtype with its own first field ('01:01/02:01') replaces the family
+    written before the code; a bare subtype ('01') keeps it.
+    """
+    match = MAC_RE.match(entry.strip())
+    if not match:
+        return None
+    gene, family, code = match.group(1).upper(), match.group(2), match.group(3).upper()
+    subtypes = table.codes.get(code)
+    if subtypes is None:
+        return None
+    return [f"{gene}*{s}" if ":" in s else f"{gene}*{family}:{s}" for s in subtypes]
+
+
+_mac_table: MacTable | None = None
+
+
+def use_mac_table(table: MacTable | None) -> None:
+    """Make NMDP codes readable everywhere (serology, trace, crossmatch)."""
+    global _mac_table
+    _mac_table = table if table and table.codes else None
+
+
+def mac_table() -> MacTable | None:
+    return _mac_table
+
+
+@dataclass
+class TypingGroups:
+    """One typing entry read at allele, G and P level."""
+    entry: str
+    kind: str                      # "NMDP code", "G group", "P group", "allele", ...
+    alleles: list[str] = field(default_factory=list)   # what the entry stands for
+    g_groups: list[str] = field(default_factory=list)
+    p_groups: list[str] = field(default_factory=list)
+    serology: list[str] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def ambiguous(self) -> bool:
+        """More than one protein (P group) or antigen is possible.
+
+        A 2-field allele spans several G groups by definition (they differ
+        outside the protein), which is resolution, not ambiguity.
+        """
+        return len(self.p_groups) > 1 or len(self.serology) > 1
+
+    @property
+    def g_code(self) -> str | None:
+        """The single G group the entry fits, if there is exactly one."""
+        return self.g_groups[0] if len(self.g_groups) == 1 else None
+
+    @property
+    def p_code(self) -> str | None:
+        return self.p_groups[0] if len(self.p_groups) == 1 else None
+
+
+def _group_index(db) -> dict[str, dict[tuple[str, str], str]]:
+    """(locus, full allele name) -> G group name / P group name."""
+    index = getattr(db, "_hla_vxm_group_index", None)
+    if index is None:
+        index = {"G": {}, "P": {}}
+        for kind, groups in (("G", db.g_groups), ("P", db.p_groups)):
+            for (locus, group), members in groups.items():
+                for member in members:
+                    index[kind][(locus, member)] = group
+        db._hla_vxm_group_index = index
+    return index
+
+
+def allele_groups(allele: str) -> tuple[list[str], list[str]] | None:
+    """G and P groups an allele (any resolution) falls in; None without IMGT data.
+
+    Every IMGT allele under the written name counts, so a 2-field allele may
+    span several G groups (the ambiguity typing at 2 fields leaves open). An
+    allele in no G group is its own G-level name (3 fields); a null allele
+    has no P group (it is not expressed).
+    """
+    db = getattr(_serology, "_db", None)
+    if db is None:
+        return None
+    name = normalize_allele(allele)
+    if "*" not in name:
+        return [], []
+    locus, body = name.split("*", 1)
+    index = _group_index(db)
+    suffix = body[-1] if body[-1] in "GP" else ""
+    if suffix:
+        group_members = (db.g_groups if suffix == "G" else db.p_groups).get((locus, body), [])
+        records = [db.alleles[(locus, m)] for m in group_members if (locus, m) in db.alleles]
+    else:
+        records = db.by_prefix.get((locus, body.rstrip("NLSQCA")), [])
+        if (locus, body) in db.alleles:
+            records = [db.alleles[(locus, body)]]
+    g_groups: dict[str, None] = {}
+    p_groups: dict[str, None] = {}
+    for record in records:
+        g = index["G"].get((locus, record.name))
+        g_groups[f"{locus}*{g}" if g else f"{locus}*{':'.join(record.fields[:3])}"] = None
+        p = index["P"].get((locus, record.name))
+        if p:
+            p_groups[f"{locus}*{p}"] = None
+        elif not record.name.endswith("N"):
+            p_groups[f"{locus}*{':'.join(record.fields[:2])}"] = None
+    return list(g_groups), list(p_groups)
+
+
+def typing_groups(entry: str) -> TypingGroups:
+    """Read one typing entry at allele, G and P level, with its serology.
+
+    NMDP codes are expanded with the active code table (use_mac_table).
+    G / P groups need the IPD-IMGT/HLA source; with the built-in table only
+    the alleles and serology are given.
+    """
+    text = entry.strip()
+    if serologic_entry(text):
+        return TypingGroups(text, "serology", serology=[serologic_entry(text)],
+                            note="serologic typing: no allele, G or P level")
+    name = normalize_allele(text)
+    if is_mac(name):
+        alleles = expand_mac(name, _mac_table) if _mac_table else None
+        if alleles is None:
+            return TypingGroups(text, "NMDP code", note=(
+                "unknown NMDP code — load a newer code table" if _mac_table
+                else "load the NMDP code table to expand this code"))
+        kind = f"NMDP code ({len(alleles)} alleles)"
+    else:
+        alleles = [name]
+        body = name.split("*", 1)[-1]
+        kind = ("G group" if body.endswith("G") else "P group" if body.endswith("P")
+                else "XX code" if body.endswith(":XX") else "allele")
+
+    found = TypingGroups(text, kind, alleles=alleles if is_mac(name) else [])
+    note = ""
+    for allele in alleles:
+        groups = allele_groups(allele)
+        if groups is None:
+            note = "G / P groups need the IPD-IMGT/HLA serology source"
+        else:
+            for target, values in ((found.g_groups, groups[0]), (found.p_groups, groups[1])):
+                target.extend(v for v in values if v not in target)
+        call = _serology.call(allele)
+        names = [call.antigen] if call.antigen else list(call.candidates)
+        found.serology.extend(n for n in names if n and n not in found.serology)
+    if not is_mac(name) and len(found.g_groups) > 1:
+        found.alleles = []                    # the G list itself is the ambiguity
+    found.note = note
+    return found
+
+
+def _mac_serology(name: str) -> SerologyCall:
+    """Serology of an NMDP code: one antigen if every allele agrees."""
+    alleles = expand_mac(name, _mac_table) if _mac_table else None
+    if alleles is None:
+        return SerologyCall(name, None, status="not-found",
+                            note="unknown NMDP code" if _mac_table
+                            else "NMDP code; no code table loaded")
+    calls = [_serology.call(a) for a in alleles]
+    antigens = list(dict.fromkeys(c.antigen for c in calls if c.antigen))
+    resolved = f"NMDP code ({len(alleles)} alleles)"
+    unread = [c.allele for c in calls if not c.antigen]
+    if len(antigens) == 1 and not unread:
+        broad = next((c.broad for c in calls if c.broad), None)
+        return SerologyCall(name, antigens[0], broad, resolved_as=resolved)
+    candidates = tuple(dict.fromkeys(
+        a for c in calls for a in ((c.antigen,) if c.antigen else c.candidates)))
+    note = ("the code's alleles differ in serology" if len(antigens) > 1 else
+            "no serology for " + ", ".join(unread) + " in this source")
+    return SerologyCall(name, None, status="ambiguous", candidates=candidates,
+                        note=note, resolved_as=resolved)
 
 
 # ---------------------------------------------------------------------------
@@ -2928,86 +3173,311 @@ _VERDICT_COLOURS = {"POSITIVE": "#b3261e", "INDETERMINATE": "#9a6700",
                     "NEGATIVE": "#1e7a46"}
 
 
-def report_to_pdf(report: VxmReport) -> bytes:
-    """The report as an A4 PDF (needs reportlab), built in memory."""
-    try:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-        from reportlab.lib.units import mm
-        from reportlab.platypus import (KeepTogether, Paragraph, SimpleDocTemplate,
-                                        Spacer, Table, TableStyle)
-    except ImportError as exc:
-        raise RuntimeError("PDF export needs reportlab (pip install reportlab)") from exc
-    from xml.sax.saxutils import escape
+class _PdfKit:
+    """Shared look for every PDF this module writes (needs reportlab)."""
 
-    styles = getSampleStyleSheet()
-    body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9, leading=12)
-    cell = ParagraphStyle("cell", parent=body, fontSize=8, leading=10)
-    head = ParagraphStyle("head", parent=cell, fontName="Helvetica-Bold")
-    h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=12,
-                        spaceBefore=10, spaceAfter=4)
-    colour = colors.HexColor(_VERDICT_COLOURS[report.verdict])
-    verdict = ParagraphStyle("verdict", parent=body, fontSize=18, leading=22,
-                             textColor=colour, fontName="Helvetica-Bold")
+    def __init__(self) -> None:
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4
+            from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+            from reportlab.lib.units import mm
+            from reportlab import platypus
+        except ImportError as exc:
+            raise RuntimeError("PDF export needs reportlab (pip install reportlab)") from exc
+        from xml.sax.saxutils import escape
+        self.colors, self.mm, self.A4, self.pl, self._escape = colors, mm, A4, platypus, escape
+        styles = getSampleStyleSheet()
+        self.title = styles["Title"]
+        self.body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9, leading=12)
+        self.cell = ParagraphStyle("cell", parent=self.body, fontSize=8, leading=10)
+        self.head = ParagraphStyle("head", parent=self.cell, fontName="Helvetica-Bold")
+        self.h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=12,
+                                 spaceBefore=10, spaceAfter=4)
+        self.width = A4[0] - 30 * mm
+        self.line = colors.HexColor("#999999")
+        self.shade = colors.HexColor("#eeeeee")
 
-    def p(text: str, style=body) -> Paragraph:
-        return Paragraph(escape(text), style)
+    def p(self, text: str, style=None):
+        return self.pl.Paragraph(self._escape(text), style or self.body)
 
-    def grid(columns: list[str], rows: list[list[str]], widths=None) -> Table:
-        data = [[p(c, head) for c in columns]] + [[p(v, cell) for v in r] for r in rows]
-        table = Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
-        table.setStyle(TableStyle([
-            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#999999")),
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eeeeee")),
+    def heading(self, text: str):
+        return self.pl.Paragraph(self._escape(text), self.h2)
+
+    def grid(self, columns: list[str], rows: list[list[str]], widths=None, extra=()):
+        data = [[self.p(c, self.head) for c in columns]] + \
+               [[self.p(v, self.cell) for v in r] for r in rows]
+        widths = widths or [self.width / len(columns)] * len(columns)
+        table = self.pl.Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
+        table.setStyle(self.pl.TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.4, self.line),
+            ("BACKGROUND", (0, 0), (-1, 0), self.shade),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2), *extra]))
         return table
 
-    width = A4[0] - 30 * mm
-    story = [Paragraph("HLA Virtual Crossmatch Report", styles["Title"]),
-             p(f"Generated {report.generated}"), Spacer(1, 6)]
-    banner = Table([[Paragraph(escape(report.verdict), verdict)],
-                    [p(report.verdict_text)]], colWidths=[width])
-    banner.setStyle(TableStyle([
-        ("BOX", (0, 0), (-1, -1), 1.5, colour),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
-    story += [banner, Paragraph("Settings", h2),
-              grid(["Setting", "Value"], [list(s) for s in report.settings],
-                   [width * 0.35, width * 0.65])]
+    def boxed(self, rows: list, colour: str, widths=None):
+        table = self.pl.Table(rows, colWidths=widths or [self.width])
+        table.setStyle(self.pl.TableStyle([
+            ("BOX", (0, 0), (-1, -1), 1.5, self.colors.HexColor(colour)),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        return table
+
+    def section(self, title: str, flowables: list) -> list:
+        """A title kept with what follows it, never alone at a page foot."""
+        return [self.pl.KeepTogether([self.heading(title), *flowables[:1]]), *flowables[1:]]
+
+    def build(self, story: list, title: str, footer: str) -> bytes:
+        mm, A4 = self.mm, self.A4
+
+        def draw_footer(canvas, doc) -> None:
+            canvas.saveState()
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(self.colors.HexColor("#666666"))
+            canvas.drawString(15 * mm, 9 * mm, footer)
+            canvas.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
+            canvas.restoreState()
+
+        buffer = io.BytesIO()
+        self.pl.SimpleDocTemplate(
+            buffer, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
+            topMargin=15 * mm, bottomMargin=17 * mm, title=title).build(
+            story, onFirstPage=draw_footer, onLaterPages=draw_footer)
+        return buffer.getvalue()
+
+
+def report_to_pdf(report: VxmReport) -> bytes:
+    """The crossmatch report as an A4 PDF (needs reportlab), built in memory."""
+    kit = _PdfKit()
+    colour = _VERDICT_COLOURS[report.verdict]
+    verdict = kit.pl.Paragraph(report.verdict, type(kit.body)(
+        "verdict", parent=kit.body, fontSize=18, leading=22, fontName="Helvetica-Bold",
+        textColor=kit.colors.HexColor(colour)))
+    story = [kit.pl.Paragraph("HLA Virtual Crossmatch Report", kit.title),
+             kit.p(f"Generated {report.generated}"), kit.pl.Spacer(1, 6),
+             kit.boxed([[verdict], [kit.p(report.verdict_text)]], colour)]
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
     for section in report.sections:
-        block = [Paragraph(escape(section.title), h2)]
-        if section.rows:
-            block.append(grid(section.columns, section.rows,
-                              [width / len(section.columns)] * len(section.columns)))
-        block += [p("- " + note, cell) for note in section.notes]
-        # A title is never left alone at the foot of a page.
-        story.append(KeepTogether(block[:2]))
-        story += block[2:]
-    story.append(Paragraph("Interpretation", h2))
-    story += [p("- " + line) for line in report.interpretation] or [p("-")]
-    story.append(Paragraph("Reviewer comments", h2))
-    story.append(p(report.comments or "None."))
-    story += [Spacer(1, 10), p(report.disclaimer, cell)]
+        block = [kit.grid(section.columns, section.rows)] if section.rows else []
+        block += [kit.p("- " + note, kit.cell) for note in section.notes]
+        story += kit.section(section.title, block or [kit.p("-")])
+    story += kit.section("Interpretation",
+                         [kit.p("- " + line) for line in report.interpretation] or [kit.p("-")])
+    story += kit.section("Reviewer comments", [kit.p(report.comments or "None.")])
+    story += [kit.pl.Spacer(1, 10), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, "HLA Virtual Crossmatch Report",
+                     f"HLA virtual crossmatch - {report.verdict} - generated {report.generated}")
 
-    def footer(canvas, doc) -> None:
-        canvas.saveState()
-        canvas.setFont("Helvetica", 7)
-        canvas.setFillColor(colors.HexColor("#666666"))
-        canvas.drawString(15 * mm, 9 * mm, f"HLA virtual crossmatch - {report.verdict}"
-                          f" - generated {report.generated}")
-        canvas.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
-        canvas.restoreState()
 
-    buffer = io.BytesIO()
-    SimpleDocTemplate(buffer, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
-                      topMargin=15 * mm, bottomMargin=17 * mm,
-                      title="HLA Virtual Crossmatch Report").build(
-        story, onFirstPage=footer, onLaterPages=footer)
-    return buffer.getvalue()
+# --- HLA typing report (one party) ----------------------------------------------
+# Unlike the crossmatch export, this is the lab's own document for ONE person,
+# so it MAY carry identifiers — but only the ones the user typed and chose to
+# print, passed in by the caller. Nothing is read from a file or kept.
+
+TYPING_REPORT_DISCLAIMER = (
+    "Generated from the typing entered in the HLA virtual crossmatch tool. "
+    "Serology, G and P groups follow the serology source listed above. "
+    "For review and sign-out by qualified laboratory staff.")
+
+
+@dataclass
+class TypingReportRow:
+    locus: str
+    entry: str                     # "" for a second position not reported
+    g_group: str
+    p_group: str
+    serology: str
+    note: str = ""
+
+
+@dataclass
+class HlaTypingReport:
+    party: str                     # "Donor" | "Recipient"
+    generated: str
+    settings: list[tuple[str, str]]
+    rows: list[TypingReportRow]
+    ambiguities: list[TypingGroups]
+    identification: list[tuple[str, str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)   # entries not placed in the grid
+    antibodies: list[tuple[str, str, int]] = field(default_factory=list)  # class, name, MFI
+    mfi_cutoff: int | None = None
+    cpra: str = ""
+    cpra_basis: str = ""
+    comments: str = ""
+    disclaimer: str = TYPING_REPORT_DISCLAIMER
+
+
+def _short_list(items: list[str], limit: int = 3) -> str:
+    if not items:
+        return "-"
+    if len(items) <= limit:
+        return " / ".join(items)
+    return f"{' / '.join(items[:limit])} … ({len(items)})"
+
+
+def antibody_class(specificity: str) -> str:
+    """'I' or 'II' from a vendor name or target ("DR7", "DQA1*05", "B7")."""
+    name = vendor_name(specificity).upper()
+    return "II" if name.startswith(("DR", "DQ", "DP")) else "I"
+
+
+def build_typing_report(party: str, entries: list[str], *,
+                        settings: list[tuple[str, str]],
+                        identification: list[tuple[str, str]] | None = None,
+                        antibodies: list[AntibodyResult] | None = None,
+                        mfi_cutoff: int | None = None,
+                        cpra: float | None = None, cpra_basis: str = "",
+                        comments: str = "",
+                        generated: str | None = None) -> HlaTypingReport:
+    """One party's typing at allele / G / P / serology level, as a report.
+
+    Recipient: `antibodies` at or above `mfi_cutoff` are listed by class as
+    the positive specificities, and a cPRA the user entered (calculated
+    elsewhere, e.g. the UNOS calculator) is printed with its basis.
+    """
+    from datetime import datetime
+    rows: list[TypingReportRow] = []
+    ambiguities: list[TypingGroups] = []
+    grouped = group_typing(entries)       # a third entry at a gene -> a note
+    for gene, typed in grouped.typing.items():
+        for position in range(2):
+            if position >= len(typed):
+                rows.append(TypingReportRow(gene, "", "", "", "",
+                                            "one typing reported (homozygous or "
+                                            "not distinguished)"))
+                continue
+            entry = typed[position]
+            groups = typing_groups(entry)
+            call = allele_to_serology(entry)
+            serology = call.antigen or "/".join(call.candidates) or "-"
+            if call.antigen and call.broad:
+                serology += f" ({call.broad})"
+            g = groups.g_code or (f"{len(groups.g_groups)} possible"
+                                  if groups.g_groups else "-")
+            note = groups.note or ("" if groups.kind == "allele" else groups.kind)
+            if call.status not in ("mapped",) and call.note:
+                note = "; ".join(filter(None, (note, call.note)))
+            rows.append(TypingReportRow(gene, entry, g, _short_list(groups.p_groups),
+                                        serology, note))
+            if groups.ambiguous or is_mac(entry):
+                ambiguities.append(groups)
+
+    positives: list[tuple[str, str, int]] = []
+    if antibodies:
+        for a in sorted(antibodies, key=lambda a: -a.mfi):
+            if mfi_cutoff is None or a.mfi >= mfi_cutoff:
+                positives.append((antibody_class(a.specificity),
+                                  vendor_name(a.specificity), a.mfi))
+    return HlaTypingReport(
+        party=party,
+        generated=generated or datetime.now().astimezone().isoformat(timespec="seconds"),
+        settings=list(settings), rows=rows, ambiguities=ambiguities,
+        identification=list(identification or []), notes=list(grouped.notes),
+        antibodies=positives,
+        mfi_cutoff=mfi_cutoff,
+        cpra="" if cpra is None else f"{cpra:g}%", cpra_basis=cpra_basis.strip(),
+        comments=comments.strip())
+
+
+def typing_report_to_pdf(report: HlaTypingReport) -> bytes:
+    """The typing report as an A4 PDF: one row per typing, grouped by locus."""
+    kit = _PdfKit()
+    colors, pl = kit.colors, kit.pl
+    story = [pl.Paragraph(f"HLA Typing Report — {report.party}", kit.title),
+             kit.p(f"Generated {report.generated}"), pl.Spacer(1, 6)]
+
+    if report.identification:
+        cells = [[kit.p(label, kit.head), kit.p(value or "-", kit.cell)]
+                 for label, value in report.identification]
+        pairs = [cells[i] + (cells[i + 1] if i + 1 < len(cells) else ["", ""])
+                 for i in range(0, len(cells), 2)]
+        w = kit.width
+        table = pl.Table(pairs, colWidths=[w * .18, w * .32, w * .18, w * .32])
+        table.setStyle(pl.TableStyle([
+            ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#555555")),
+            ("BACKGROUND", (0, 0), (0, -1), kit.shade),
+            ("BACKGROUND", (2, 0), (2, -1), kit.shade),
+            ("INNERGRID", (0, 0), (-1, -1), 0.3, kit.line)]))
+        story += kit.section(f"{report.party} identification", [table])
+
+    # The typing grid: two rows per locus, the locus cell spanning both.
+    columns = ["Locus", "Typing", "G group", "P group", "Serology", "Note"]
+    widths = [kit.width * f for f in (.09, .19, .17, .19, .13, .23)]
+    rows, spans, first, shade = [], [], 0, False
+    for i, r in enumerate(report.rows):
+        new_locus = i == 0 or r.locus != report.rows[i - 1].locus
+        if new_locus:
+            first, shade = i, not shade if i else False
+            spans.append(("LINEABOVE", (0, i + 1), (-1, i + 1), 1, colors.black))
+        last = i + 1 == len(report.rows) or report.rows[i + 1].locus != r.locus
+        if last and i > first:
+            spans.append(("SPAN", (0, first + 1), (0, i + 1)))
+        if shade:
+            spans.append(("BACKGROUND", (1, i + 1), (-1, i + 1), colors.HexColor("#f6f6f6")))
+        rows.append([r.locus if new_locus else "", r.entry or "—", r.g_group,
+                     r.p_group, r.serology, r.note])
+    spans.append(("VALIGN", (0, 1), (0, -1), "MIDDLE"))
+    story += kit.section("HLA typing", [kit.grid(columns, rows, widths, spans)])
+    for note in report.notes:
+        story.append(kit.p("NOT IN THE TABLE — " + note, kit.head))
+    story.append(kit.p("G group: identical in the antigen-recognition domain "
+                       "(exons 2/3 class I, exon 2 class II) at the nucleotide "
+                       "level. P group: identical protein in that domain.", kit.cell))
+
+    if report.party == "Recipient":
+        cutoff = f" (MFI ≥ {report.mfi_cutoff})" if report.mfi_cutoff else ""
+        by_class = {c: [(n, m) for k, n, m in report.antibodies if k == c] for c in ("I", "II")}
+        longest = max(len(by_class["I"]), len(by_class["II"]), 1)
+        table_rows = []
+        for i in range(longest):
+            row = []
+            for c in ("I", "II"):
+                row += list(map(str, by_class[c][i])) if i < len(by_class[c]) else ["", ""]
+            table_rows.append(row)
+        if not report.antibodies:
+            table_rows = [["None", "", "None", "", ]]
+        w = kit.width / 4
+        block = [kit.grid(["Class I", "MFI", "Class II", "MFI"], table_rows, [w] * 4,
+                          [("LINEAFTER", (1, 0), (1, -1), 1.2, colors.black)])]
+        cpra = report.cpra or "not entered"
+        block += [pl.Spacer(1, 6), kit.boxed(
+            [[kit.p(f"cPRA: {cpra}", type(kit.body)(
+                "cpra", parent=kit.body, fontSize=13, leading=16,
+                fontName="Helvetica-Bold"))],
+             [kit.p(report.cpra_basis or "Basis of the cPRA not stated.", kit.cell)]],
+            "#555555")]
+        unacceptable = ", ".join(n for _, n, _ in report.antibodies) or "none"
+        block.append(kit.p(f"Unacceptable antigens{cutoff}: {unacceptable}", kit.cell))
+        story += kit.section(f"Positive antibody specificities{cutoff}", block)
+
+    if report.ambiguities:
+        amb_rows = [[g.entry, g.kind, ", ".join(g.alleles) or "-",
+                     ", ".join(g.p_groups) or "-", "/".join(g.serology) or "-",
+                     f"{len(g.g_groups)}: " + ", ".join(g.g_groups[:12])
+                     + (" …" if len(g.g_groups) > 12 else "")]
+                    for g in report.ambiguities]
+        widths = [kit.width * f for f in (.12, .14, .18, .16, .1, .3)]
+        story += kit.section("Ambiguity list", [
+            kit.grid(["Typing", "Kind", "Alleles", "P groups", "Serology", "G groups"],
+                     amb_rows, widths),
+            kit.p("NMDP codes and entries with more than one possible protein "
+                  "(P group) or antigen. A 2-field allele spanning several G groups "
+                  "is resolution, not ambiguity, and is not listed.", kit.cell)])
+
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
+    story += kit.section("Comments", [kit.p(report.comments or "None.")])
+    story += [pl.Spacer(1, 18), kit.p("Reviewed by: ______________________    "
+                                      "Date: ______________", kit.body),
+              pl.Spacer(1, 8), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, f"HLA Typing Report - {report.party}",
+                     f"HLA typing report - {report.party} - generated {report.generated}")
 
 
 # ---------------------------------------------------------------------------

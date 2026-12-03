@@ -106,10 +106,34 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   disclaimer), two writers, built in memory for `st.download_button`.
 - `crossmatch_verdict`: POSITIVE (any DSA) / INDETERMINATE (no DSA but an
   unmapped donor entry) / NEGATIVE. Never a green NEGATIVE over a gap.
-- NO patient identifiers in any export — the engine never receives them.
+- NO patient identifiers in the crossmatch export — `build_report` never
+  receives them (the typing report is the opt-in exception, see below).
   A report built while example inputs remain says so in its settings.
 - `eplet_mismatch(..., table)` uses the lab's eplet table when one is
   loaded; otherwise the illustrative `EPLETS`, and the report says which.
+
+## NMDP codes, G / P groups (`expand_mac`, `typing_groups`, `use_mac_table`)
+- An NMDP code ("A*02:AB") expands with the NMDP table (numer.v3): a bare
+  subtype keeps the family (A*02:01/A*02:02), one with its own first field
+  replaces it ("01:01/02:01"). "XX" is NOT a code here; hla-sero reads it.
+- NMDP ADDS codes and never changes one, so an old table is incomplete, not
+  wrong: an unknown code is flagged, never guessed. The app downloads the
+  table at most daily (`download_mac_table`, explicit network call), or
+  takes an upload; a failed download is remembered for the session.
+- `allele_to_serology` reads an NMDP code: one antigen across its alleles ->
+  mapped; otherwise ambiguous (candidates) -> indeterminate, never dropped.
+- G / P need the IPD-IMGT/HLA source (`allele_groups`). A 2-field allele
+  spans several G groups — resolution, not ambiguity. "Ambiguous" means more
+  than one P group or antigen. Conversion to a G or P code only where ONE
+  exists; the rest stay as codes and are listed.
+
+## Typing report (`build_typing_report`, `typing_report_to_pdf`)
+- One party: locus grid (two rows per locus: typing, G, P, serology, note),
+  ambiguity list, settings, comments, sign-off line. A third entry at a gene
+  is listed under the table, not dropped.
+- Recipient: positive specificities (>= cutoff) by class I / II side by
+  side, unacceptable antigens, and a cPRA the USER enters with its basis
+  (it is calculated elsewhere, e.g. the OPTN calculator; we do not compute it).
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
@@ -139,8 +163,11 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - Patient identifiers (name, sample ID, MRN/donor ID, DOB) are TYPED by the
   user, only to pick/confirm the right report in a multi-patient file.
   `identifiers_found` only SEARCHES a page for them and returns found/not
-  found. Never read identifiers out of a file, never store, log, display or
-  export them, and never write uploads to disk — `app.py` works in memory only.
+  found. Never read identifiers out of a file, never store, log or display
+  them, and never write uploads to disk — `app.py` works in memory only.
+  ONE exception (user request): the TYPING report PDF prints the identifiers
+  the user typed, only when they tick "Print the identifiers…". Never in the
+  crossmatch export (PDF/XML), a file name, a log or on disk.
 - Identification rule (`identity_confirmed`, set by the lab): a deceased
   donor is identified by the UNOS donor ID alone; a patient or living donor
   needs at least TWO matching identifiers, and first + last name together
