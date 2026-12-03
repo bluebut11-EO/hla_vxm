@@ -38,7 +38,8 @@ def test_below_cutoff_is_ignored():
 
 def test_heterodimer_bead_counts_both_chains():
     targets, failed = v.antibody_targets("DQA1*05:01/DQB1*02:01")
-    assert targets == ["DQA1*05:01", "DQ2"] and failed == []
+    # separate: each chain at the vendor's level (alpha first field, beta serology)
+    assert targets == ["DQA1*05", "DQ2"] and failed == []
     # donor shares only the beta chain -> still flagged (may over-call)
     res = xm(["DQB1*02:01", "DQA1*01:02"], [("DQA1*05:01/DQB1*02:01", 8000)])
     assert res.result == "POSITIVE"
@@ -73,4 +74,51 @@ def test_antibody_table_reads_heterodimer_cells():
     assert [a.specificity for a in report.antibodies] == ["DQA1*05:01/DQB1*02:01", "DPB1*04:01"]
     assert report.skipped == []
     antibodies, unconverted = v.antibodies_for_crossmatch(report)
-    assert {a.specificity for a in antibodies} == {"DQA1*05:01", "DQ2", "DPB1*04:01"}
+    assert {a.specificity for a in antibodies} == {"DQA1*05", "DQ2", "DPB1*04:01"}
+
+
+# --- DQ / DP chain mode: separate chains vs one heterodimer ----------------
+
+DIMER = [v.AntibodyResult("DQA1*05:01/DQB1*02:01", 6000)]
+
+
+def dimer_xm(donor, mode):
+    return v.virtual_crossmatch(v.Donor("D", donor), v.Recipient("R", DIMER), chain_mode=mode)
+
+
+def test_separate_mode_counts_either_chain():
+    assert dimer_xm(["DQA1*01:02", "DQB1*02:01"], "separate").result == "POSITIVE"   # beta only
+    assert dimer_xm(["DQA1*05:05", "DQB1*06:02"], "separate").result == "POSITIVE"   # alpha, field 1
+
+
+def test_complex_mode_needs_both_chains():
+    assert dimer_xm(["DQA1*01:02", "DQB1*02:01"], "complex").result == "NEGATIVE"
+    assert dimer_xm(["DQA1*05:01:01", "DQB1*06:02"], "complex").result == "NEGATIVE"
+    hit = dimer_xm(["DQA1*05:01:01", "DQA1*01:02", "DQB1*06:02", "DQB1*02:01:01"], "complex")
+    assert hit.result == "POSITIVE"                 # trans pairing still forms it
+    assert hit.hits[0].match_level == "heterodimer"
+
+
+def test_complex_mode_cannot_rule_out_an_untyped_chain():
+    # Deceased donor reported in serology, no DQA1: the alpha cannot be excluded.
+    res = dimer_xm(["DQ2"], "complex")
+    assert res.result == "POSITIVE"
+    assert res.hits[0].match_level == "heterodimer (chain not typed)"
+
+
+def test_lis_cell_with_both_chains_keeps_the_heterodimer():
+    report = v.parse_antibody_table([["Antibody", "MFI"],
+                                     ["DQ2 (DQA1*05:01:01/DQB1*02:01:01)", "6000"]], 3000)
+    item = report.antibodies[0]
+    assert item.label == "DQ2 (DQA1*05:01/DQB1*02:01)"
+    antibodies, _ = v.antibodies_for_crossmatch(report)
+    assert antibodies[0].specificity == "DQA1*05:01/DQB1*02:01"
+    rec = v.Recipient("R", antibodies)
+    assert set(v.unacceptable_antigens(rec, chain_mode="complex")) == {"DQA1*05:01+DQB1*02:01"}
+    assert set(v.unacceptable_antigens(rec, chain_mode="separate")) == {"DQA1*05", "DQ2"}
+
+
+def test_trace_shows_the_heterodimer_on_both_chains():
+    rows = v.trace_typing(v.Donor("D", ["DQA1*05:01:01", "DQB1*02:01:01"]),
+                          v.Recipient("R", DIMER), chain_mode="complex")
+    assert all("anti-DQA1*05:01/DQB1*02:01 (6000)" in r.antibodies for r in rows)

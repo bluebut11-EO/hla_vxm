@@ -14,6 +14,7 @@ import html
 import importlib
 import io
 import os
+from dataclasses import dataclass
 
 import streamlit as st
 
@@ -37,7 +38,14 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     load_antibodies_from_csv,
     parse_antibody_table,
     antibodies_for_crossmatch,
-    extract_alleles,
+    align_rows_to_header,
+    cells_from_positions,
+    trace_typing,
+    vendor_name,
+    EPLETS,
+    beads_from_import,
+    eplet_antibody_analysis,
+    parse_eplet_table,
     read_typing_pdf,
     parse_typing_report,
     group_typing,
@@ -49,7 +57,6 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     TypingPage,
     TYPING_LOCI,
     sniff_rows,
-    rows_from_positions,
     parse_xponent_csv,
     parse_bead_map,
     normalize_well,
@@ -68,6 +75,26 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     SerologyUnavailable,
     use_builtin_serology,
     use_imgt_serology,
+    use_imgt_files,
+    MacTable,
+    download_mac_table,
+    mac_table_from_upload,
+    use_mac_table,
+    mac_table,
+    typing_groups,
+    is_mac,
+    build_typing_report,
+    typing_report_to_pdf,
+    wmda_files_from_uploads,
+    WMDA_FILES,
+    serology_source,
+    ImportedAntibody,
+    AntibodyImport,
+    crossmatch_verdict,
+    VERDICT_TEXT,
+    build_report,
+    report_to_pdf,
+    report_to_xml,
 )
 
 st.set_page_config(page_title="HLA Virtual Crossmatch", page_icon="🧬",
@@ -135,12 +162,23 @@ st.markdown("""
   .hint { font-size: .9rem; opacity: .7; }
   div[data-testid="stDataFrame"] { font-size: 1rem; }
   section[data-testid="stSidebar"] { min-width: 310px; }
+  .flow { display:flex; align-items:stretch; gap:.4rem; flex-wrap:wrap;
+          margin:.2rem 0 1rem; }
+  .flow .arrow { align-self:center; opacity:.4; font-size:1.2rem; }
+  .stage { flex:1 1 180px; border:1px solid rgba(128,128,128,.35);
+           border-radius:10px; padding:.45rem .7rem; }
+  .stage .t { display:block; font-size:.75rem; font-weight:700;
+              letter-spacing:.08em; text-transform:uppercase; opacity:.6; }
+  .stage .v { display:block; font-size:.98rem; margin-top:.1rem; }
+  .stage.ok  { border-color:#1e7a4688; }
+  .stage.warn{ border-color:#9a6700; background:#9a670012; }
+  .stage.pos { border-color:#b3261e; background:#b3261e14; color:#b3261e; }
+  .stage.neg { border-color:#1e7a46; background:#1e7a4614; color:#1e7a46; }
+  .stage.ind { border-color:#9a6700; background:#9a670014; color:#9a6700; }
+  .st-key-lab_comments textarea { font-family: inherit; font-size: 1rem !important; }
+  p.ref { font-size:.88rem; margin:.1rem 0 .5rem; line-height:1.3; }
 </style>
 """, unsafe_allow_html=True)
-
-
-def step(label: str) -> None:
-    st.markdown(f'<div class="step">{label}</div>', unsafe_allow_html=True)
 
 
 # --- header ---------------------------------------------------------------
@@ -152,7 +190,7 @@ st.markdown(
     'mismatch. Synthetic data only; no PHI.</p>',
     unsafe_allow_html=True)
 
-# --- settings -------------------------------------------------------------
+# --- reference data: IPD-IMGT/HLA download -------------------------------
 @st.cache_resource(show_spinner="Downloading the IPD-IMGT/HLA release "
                                 "(first run only)...")
 def install_imgt_release() -> str:
@@ -164,8 +202,9 @@ def install_imgt_release() -> str:
     return use_imgt_serology(update=True)
 
 
+# --- sidebar: the choices that shape the analysis --------------------------
 with st.sidebar:
-    st.header("Transplant setting")
+    st.markdown("### 1 · Case")
     transplant = st.radio(
         "Transplant type", ["solid_organ", "hsct"],
         format_func=lambda k: {"solid_organ": "Solid organ",
@@ -192,42 +231,34 @@ with st.sidebar:
         match_loci = SOT_LOCI if grade == "A, B, DR" else SOT_LOCI_EXTENDED
         match_level = "antigen"
 
-    st.divider()
-    st.header("Settings")
+    st.markdown("### 2 · Analysis")
     mfi_cutoff = st.slider(
         "MFI cutoff for unacceptable antigens",
         min_value=500, max_value=15000, value=DEFAULT_MFI_CUTOFF, step=500,
         help="Antibody specificities at or above this MFI define the "
              "recipient's unacceptable antigens.")
-    serology_choice = st.radio(
-        "Serology source", ["imgt", "builtin"],
-        format_func=lambda k: {"imgt": "IPD-IMGT/HLA (hla-sero)",
-                               "builtin": "Built-in demo table"}[k],
-        help="IPD-IMGT/HLA reads every allele from the installed WMDA release "
-             "via hla-serologic-converter. The built-in table is a small "
-             "illustrative subset that needs nothing installed.")
-    if serology_choice == "imgt":
-        try:
-            st.caption(f"Using {use_imgt_serology()}")
-        except SerologyUnavailable:
-            # No release on disk yet - typical on a fresh cloud deployment,
-            # where nobody can run `hla-sero update`. Download once.
-            try:
-                st.caption(f"Using {install_imgt_release()}")
-            except SerologyUnavailable as exc:
-                st.warning(f"{exc}. Falling back to the built-in table.")
-                use_builtin_serology()
-    else:
-        use_builtin_serology()
+    chain_mode = st.radio(
+        "DQ / DP antibodies", ["separate", "complex"],
+        format_func={"separate": "Each chain separately",
+                     "complex": "Heterodimer (both chains)"}.get,
+        help="Labs differ. SEPARATE: DQA1, DQB1, DPA1 and DPB1 are each "
+             "compared on their own; a DQA1*05:01/DQB1*02:01 bead counts for "
+             "both chains. HETERODIMER: when the antibody's molecular name gives "
+             "both chains, it is one antigen and the donor must carry both "
+             "(cis or trans). Without a molecular name only the vendor's "
+             "serology is known, so both options read it the same way.")
     import_positives_only = st.checkbox(
         "Import positives only", value=True,
         help="Uncheck to import every bead and filter them on screen. "
              "Anything filtered out is still listed, never dropped silently.")
+
+    st.markdown("### Reference data")
+    reference_status = st.container()      # filled once the files are loaded
     st.divider()
     st.caption("Uploads are parsed in memory and never written to disk. "
                "Identifiers you type are used only to check that a file "
                "belongs to that person; nothing is read out of the file, "
-               "saved, or logged.")
+               "saved, logged or exported.")
 
 
 # --- file reading ---------------------------------------------------------
@@ -256,7 +287,9 @@ def pdf_rows(data: bytes) -> list[list[str]]:
                 continue
             words = [(w["x0"], w["x1"], w["top"], w["text"])
                      for w in page.extract_words()]
-            rows.extend(rows_from_positions(words))
+            # Cells go under the header column they sit beneath, so Class I and
+            # Class II lists printed side by side both survive.
+            rows.extend(align_rows_to_header(cells_from_positions(words)))
 
     if not any(cell.strip() for row in rows for cell in row):
         raise ValueError(
@@ -391,15 +424,32 @@ DEFAULT_DONOR = "A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01"
 DEFAULT_ANTIBODIES = "B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3800\nB8,1500"
 DEFAULT_RECIPIENT = ("A*01:01\nA*23:01\nB*44:02\nB*35:01\n"
                      "DRB1*01:01\nDRB1*15:01\nDQB1*06:02")
-for key, default in (("donor_text", DEFAULT_DONOR),
-                     ("antibody_text", DEFAULT_ANTIBODIES),
-                     ("recipient_text", DEFAULT_RECIPIENT)):
+DEMO_INPUTS = {"donor_text": ("Donor typing", DEFAULT_DONOR),
+               "antibody_text": ("Recipient antibodies", DEFAULT_ANTIBODIES),
+               "recipient_text": ("Recipient typing", DEFAULT_RECIPIENT)}
+for key, (_, default) in DEMO_INPUTS.items():
     st.session_state.setdefault(key, default)
 
 
-# --- step 1: load ---------------------------------------------------------
-step("Step 1 — Identify the patients and load their files")
+def md_safe(text: str) -> str:
+    """Escape '*' so A*02:01 is not read as Markdown italics."""
+    return text.replace("*", "\\*")
 
+
+def apply_input(key: str, text: str) -> None:
+    """Load real data into one input and clear the demo values in the others.
+
+    Leaving the example antibodies beside a real typing would produce a
+    real-looking DSA that belongs to no patient.
+    """
+    st.session_state[key] = text
+    for other, (_, default) in DEMO_INPUTS.items():
+        if other != key and st.session_state.get(other) == default:
+            st.session_state[other] = ""
+    st.rerun()
+
+
+# --- identifiers and typing files ------------------------------------------
 ID_FIELDS = (("name", "Name (first and last)"), ("sample_id", "Sample / accession ID"),
              ("mrn", "MRN"), ("dob", "DOB (MM/DD/YYYY)"))
 UNOS_FIELD = ("unos_id", "UNOS donor ID")
@@ -434,36 +484,6 @@ def identifiers(slug: str) -> dict[str, str]:
     else:
         keys = [key for key, _ in ID_FIELDS]
     return {key: st.session_state.get(f"id_{slug}_{key}", "") for key in keys}
-
-
-with st.expander("🔒  Patient identifiers — used for matching only, never stored",
-                 expanded=True):
-    st.markdown(
-        '<p class="hint">A report file can hold several patients. Type the '
-        'identifiers of the person you mean and only the matching report is '
-        'used. They live in this browser session\'s memory only: never written '
-        'to disk, logged, shown in results, or read out of the file — the file '
-        'is only searched for what you type. Close the tab or press Clear to '
-        'forget them.</p>', unsafe_allow_html=True)
-    st.warning("This page runs on a server. Typing a real identifier sends it "
-               "to that server, even though nothing is kept. Use real patient "
-               "data only where your institution has approved the hosting "
-               "(e.g. run it locally: `streamlit run app.py`).")
-    id_recipient, id_donor = st.columns(2)
-    with id_recipient:
-        identifier_inputs("Recipient", "recipient")
-    with id_donor:
-        identifier_inputs("Donor", "donor")
-    if st.button("Clear identifiers"):
-        for slug in ("recipient", "donor"):
-            for key in ALL_ID_KEYS:
-                st.session_state[f"id_{slug}_{key}"] = ""
-        st.rerun()
-
-tab_donor, tab_recipient, tab_ab, tab_raw = st.tabs(
-    ["🧬  Donor typing", "🧬  Recipient typing",
-     "🧪  Antibody results", "⚙️  Luminex raw (xPONENT)"])
-
 
 def read_typing_pages(upload) -> list[TypingPage]:
     """Uploaded typing file -> one TypingPage per report page."""
@@ -580,428 +600,1084 @@ def typing_tab(role: str, target_key: str, slug: str) -> None:
     st.markdown(typing_table([(role, report.entries())], "brackets"),
                 unsafe_allow_html=True)
     for note in report.notes:
-        st.warning(note)
+        st.warning(md_safe(note))
     if st.button(f"Use as {role.lower()} typing", key=f"apply_{slug}",
                  type="primary"):
-        st.session_state[target_key] = "\n".join(report.entries())
-        st.rerun()
+        apply_input(target_key, "\n".join(report.entries()))
 
 
-with tab_donor:
-    typing_tab("Donor", "donor_text", "donor")
 
-with tab_recipient:
-    typing_tab("Recipient", "recipient_text", "recipient")
+def entries(key: str) -> list[str]:
+    """Non-empty lines of one input box."""
+    return [line.strip() for line in st.session_state.get(key, "").splitlines()
+            if line.strip()]
 
-with tab_ab:
-    st.markdown("### Recipient antibody results")
+
+def hint(text: str) -> None:
+    st.markdown(f'<p class="hint">{text}</p>', unsafe_allow_html=True)
+
+
+# ===========================================================================
+# Layout: a status strip, then one tab per stage of the work.
+#   ① Data  →  ② Review  →  ③ Results  →  ④ Interpretation & export
+#   ⚙ Reference data (IMGT release, eplet table, bead lot) is filled FIRST in
+#   code, although it is shown last, because every other stage reads it.
+# ===========================================================================
+status_strip = st.container()
+tab_data, tab_review, tab_results, tab_report, tab_ref = st.tabs(
+    ["①  Data", "②  Review", "③  Results", "④  Reports & export",
+     "⚙  Reference data"])
+
+
+# --- ⚙ reference data ---------------------------------------------------------
+
+def serology_reference() -> None:
+    st.markdown("#### Serology — allele → antigen")
+    choice = st.radio(
+        "Serology source", ["imgt", "upload", "builtin"], key="serology_choice",
+        horizontal=True,
+        format_func={"imgt": "IPD-IMGT/HLA (installed release)",
+                     "upload": "IPD-IMGT/HLA (upload WMDA files)",
+                     "builtin": "Built-in demo table"}.get,
+        help="Every donor allele is converted to its serologic antigen with "
+             "this source before it is compared with the antibody list.")
+    if choice == "upload":
+        files = st.file_uploader(
+            "WMDA files, or a .zip of the release's wmda folder",
+            type=["txt", "zip"], accept_multiple_files=True, key="wmda_files")
+        hint("Needed: " + ", ".join(WMDA_FILES) + " — the <b>wmda/</b> folder of "
+             "an IPD-IMGT/HLA release your laboratory has validated. Public "
+             "reference files: they are held in a temporary folder only while "
+             "they are read.")
+        try:
+            found = wmda_files_from_uploads([(f.name, f.getvalue()) for f in files or []])
+        except Exception as exc:  # noqa: BLE001 — a damaged zip, shown to the user
+            st.error(f"Could not read the upload: {exc}")
+            found = {}
+        missing = [name for name in WMDA_FILES if name not in found]
+        if missing:
+            use_builtin_serology()
+            if files:
+                st.warning("Still missing: " + ", ".join(missing)
+                           + ". The built-in demo table is used until all four "
+                             "are loaded.")
+            else:
+                st.info("Upload the four files. The built-in demo table is used "
+                        "until then.")
+        else:
+            try:
+                use_imgt_files(found)
+            except SerologyUnavailable as exc:
+                st.error(f"{exc}. Using the built-in demo table.")
+                use_builtin_serology()
+    elif choice == "imgt":
+        try:
+            use_imgt_serology()
+        except SerologyUnavailable:
+            # No release on disk yet - typical on a fresh cloud deployment,
+            # where nobody can run `hla-sero update`. Download once.
+            try:
+                install_imgt_release()
+            except SerologyUnavailable as exc:
+                st.warning(f"{exc}. Falling back to the built-in table.")
+                use_builtin_serology()
+    else:
+        use_builtin_serology()
+    st.success(f"Active: **{serology_source()}**")
+
+
+def eplet_reference() -> tuple[dict, str]:
+    """The eplet table chosen by the lab, and how to describe it."""
+    st.markdown("#### Eplet table — allele → eplets")
+    hint("From the HLA Eplet Registry, supplied by your laboratory: one row per "
+         "allele (<span class='mono'>A*02:01 | 62GE 107W …</span>) or one row "
+         "per allele/eplet pair. Used by the eplet mismatch and the antibody "
+         "epitope analysis.")
+    source = st.radio(
+        "Eplet table", ["none", "upload", "demo"], horizontal=True,
+        format_func={"none": "None", "upload": "Upload",
+                     "demo": "Illustrative demo (not for clinical use)"}.get,
+        key="eplet_source")
+    if source == "upload":
+        eplet_file = st.file_uploader("Eplet table file", type=UPLOAD_TYPES,
+                                      key="eplet_file")
+        if eplet_file is None:
+            return {}, "none"
+        signature = (eplet_file.name, eplet_file.size)
+        if st.session_state.get("_eplet_sig") != signature:
+            try:
+                st.session_state["eplet_table"] = parse_eplet_table(read_rows(eplet_file))
+            except ValueError as exc:
+                st.session_state["eplet_table"] = ({}, [str(exc)])
+            st.session_state["_eplet_sig"] = signature
+        table, bad = st.session_state["eplet_table"]
+        st.success(f"**{len(table)}** alleles with eplets read")
+        if bad:
+            with st.expander(f"{len(bad)} rows not understood"):
+                st.write("\n".join(f"- {md_safe(b)}" for b in bad[:200]))
+        return table, f"uploaded ({len(table)} alleles)"
+    if source == "demo":
+        st.warning("The demo table is a small invented teaching set. It is not "
+                   "the Eplet Registry and must not be used for a patient.")
+        return EPLETS, "illustrative demo table"
+    return {}, "none"
+
+
+def bead_lot_reference():
+    """The Luminex kit's lot file (bead region → specificity), or None."""
+    st.markdown("#### Luminex bead lot file — region → specificity")
+    hint("Ships with each single-antigen kit lot and belongs to the laboratory "
+         "that bought it; it is never bundled here. Needed to read an xPONENT "
+         "raw export in ① Data → Luminex raw.")
+    lot_file = st.file_uploader("Bead lot file", type=UPLOAD_TYPES, key="lot_file")
+    if lot_file is None:
+        return None
+    signature = (lot_file.name, lot_file.size)
+    if st.session_state.get("_lot_sig") != signature:
+        try:
+            st.session_state["bead_map"] = ("ok", parse_bead_map(read_rows(lot_file)))
+        except ValueError as exc:
+            st.session_state["bead_map"] = ("error", str(exc))
+        st.session_state["_lot_sig"] = signature
+    status, value = st.session_state["bead_map"]
+    if status == "error":
+        st.error(value)
+        return None
+    if not value.specificities:
+        st.error("No bead regions and specificities found in the lot file.")
+        return None
+    st.success(f"**{len(value.specificities)}** bead regions mapped")
+    return value
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
+def nmdp_codes_download() -> MacTable:
+    """The current NMDP table, fetched at most once a day per server."""
+    return download_mac_table()
+
+
+def mac_reference() -> None:
+    st.markdown("#### NMDP allele codes — code → alleles")
+    hint("NMDP multiple allele codes (A*02:AB = A*02:01/02:02). NMDP adds codes "
+         "continuously and never changes an issued one, so an older table is "
+         "incomplete, not wrong: a newer code reads as unknown and is flagged.")
+    choice = st.radio(
+        "NMDP code table", ["download", "upload", "none"], horizontal=True,
+        key="mac_choice",
+        format_func={"download": "Latest from NMDP (refreshed daily)",
+                     "upload": "Upload numer.v3 (.zip / .txt)", "none": "None"}.get)
+    table = None
+    if choice == "download":
+        # A failure is remembered for the session, so reruns do not each wait
+        # for the network; "Retry" clears it.
+        failed = st.session_state.get("_mac_download_failed")
+        if not failed:
+            try:
+                table = nmdp_codes_download()
+            except Exception as exc:  # noqa: BLE001 — offline, blocked, server down
+                failed = st.session_state["_mac_download_failed"] = type(exc).__name__
+        if failed:
+            st.warning(f"Could not reach NMDP ({failed}). Upload the file instead "
+                       "(numer.v3.zip from NMDP's MAC page), or retry.")
+            if st.button("Retry download"):
+                st.session_state.pop("_mac_download_failed", None)
+                st.rerun()
+    elif choice == "upload":
+        upload = st.file_uploader("numer.v3.zip or numer.v3.txt", type=["zip", "txt"],
+                                  key="mac_file")
+        if upload is not None:
+            signature = (upload.name, upload.size)
+            if st.session_state.get("_mac_sig") != signature:
+                try:
+                    st.session_state["mac_upload"] = mac_table_from_upload(
+                        upload.name, upload.getvalue())
+                except Exception as exc:  # noqa: BLE001 — damaged file
+                    st.session_state["mac_upload"] = None
+                    st.error(f"Could not read the file: {exc}")
+                st.session_state["_mac_sig"] = signature
+            table = st.session_state.get("mac_upload")
+    use_mac_table(table)
+    if table and table.codes:
+        st.success(table.label)
+    elif choice != "none" and table is not None:
+        st.error("No codes found in that file.")
+
+
+with tab_ref:
+    st.markdown("### Reference data")
+    hint("Files the laboratory keeps and reuses from case to case. They are "
+         "reference files, not patient data. Set them once; the sidebar shows "
+         "what is active.")
+    with st.container(border=True):
+        serology_reference()
+    with st.container(border=True):
+        eplet_table, eplet_label = eplet_reference()
+    with st.container(border=True):
+        mac_reference()
+    with st.container(border=True):
+        bead_map = bead_lot_reference()
+
+with reference_status:
     st.markdown(
-        '<p class="hint">Luminex single-antigen-bead export or an LIS final '
-        'report — CSV, Excel or PDF. A header row is used when one is '
-        'recognised; otherwise columns are detected by content.</p>',
+        f'<p class="ref"><b>Serology</b><br>{html.escape(serology_source())}</p>'
+        f'<p class="ref"><b>Eplet table</b><br>{html.escape(eplet_label)}</p>'
+        f'<p class="ref"><b>NMDP codes</b><br>'
+        f'{f"{len(mac_table().codes):,} codes" if mac_table() else "none"}</p>'
+        f'<p class="ref"><b>Bead lot</b><br>'
+        f'{f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
         unsafe_allow_html=True)
+    st.caption("Change these in the ⚙ Reference data tab.")
 
+
+# --- ① data ---------------------------------------------------------------------
+
+def antibody_file_tab() -> None:
+    st.markdown("### Recipient antibody results")
+    hint("Luminex single-antigen-bead export or an LIS final report — CSV, Excel "
+         "or PDF. A header row is used when one is recognised; otherwise columns "
+         "are detected by content. Class I and Class II lists printed side by "
+         "side are both read.")
     ab_file = st.file_uploader("Antibody result file", type=UPLOAD_TYPES,
                                key="ab_file")
 
     def parse_antibodies(rows):
         cutoff = mfi_cutoff if import_positives_only else None
         st.session_state["ab_import"] = ("ok", parse_antibody_table(rows, cutoff))
+        # The eplet analysis needs every bead, negatives included.
+        st.session_state["ab_full"] = parse_antibody_table(rows, None)
 
     state = import_file(ab_file, "ab_import", parse_antibodies, "_ab_sig")
-    if state and state[0] == "error":
+    if not state:
+        return
+    if state[0] == "error":
         st.error(state[1])
-    elif state:
-        report = state[1]
-        if report.method == "none":
-            st.error("No specificity and MFI columns found. "
-                     "Check the file layout.")
-        else:
-            source = (f"columns **{report.columns[0]}** / **{report.columns[1]}**"
-                      if report.columns else "no header — columns detected by content")
-            st.success(f"**{len(report.antibodies)}** results read — {source}")
+        return
+    report = state[1]
+    if report.method == "none":
+        st.error("No specificity and MFI columns found. Check the file layout.")
+        return
+    source = (f"columns **{report.columns[0]}** / **{report.columns[1]}**"
+              if report.columns else "no header — columns detected by content")
+    st.success(f"**{len(report.antibodies)}** results read — {source}")
 
-            converted, unconverted = antibodies_for_crossmatch(report)
-            left, right = st.columns([3, 2])
-            with left:
-                if report.antibodies:
-                    st.dataframe(
-                        [{"Row": a.source_row, "Specificity": a.specificity,
-                          "MFI": a.mfi} for a in report.antibodies],
-                        width="stretch", hide_index=True, height=260)
-            with right:
-                if converted:
-                    st.markdown("**Serologic equivalents used for crossmatch**")
-                    st.dataframe(
-                        [{"Antigen": a.specificity, "MFI": a.mfi} for a in converted],
-                        width="stretch", hide_index=True, height=260)
+    converted, unconverted = antibodies_for_crossmatch(report)
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("**As reported**")
+        if report.antibodies:
+            st.dataframe(
+                [{"Row": a.source_row, "Specificity": a.label, "MFI": a.mfi}
+                 for a in report.antibodies],
+                width="stretch", hide_index=True, height=260)
+    with right:
+        st.markdown("**Compared with the donor**")
+        if converted:
+            st.dataframe(
+                [{"Target": vendor_name(a.specificity), "MFI": a.mfi}
+                 for a in converted],
+                width="stretch", hide_index=True, height=260)
+    st.caption("Antibodies are compared by the vendor's serologic name, not the "
+               "molecular name. DP / DQA names have no WHO serology and are "
+               + md_safe("compared at the first field (DP23 → every DPB1*23)."))
+    if unconverted:
+        st.warning(
+            "No serologic equivalent, so these cannot be compared to a donor "
+            "antigen and were left out: **" + md_safe(", ".join(unconverted))
+            + "** — kept in the list they would match nothing, which reads as a "
+              "negative crossmatch.")
+    if report.skipped:
+        with st.expander(f"{len(report.skipped)} rows not imported"):
+            st.dataframe(
+                [{"Row": s.source_row, "Reason": s.reason, "Content": s.content}
+                 for s in report.skipped],
+                width="stretch", hide_index=True)
+    if converted and st.button("Use as recipient antibodies →", key="apply_ab",
+                               type="primary"):
+        st.session_state["panel"] = st.session_state.get("ab_full")
+        apply_input("antibody_text", "\n".join(
+            f"{a.specificity},{a.mfi}" for a in converted))
 
-            if unconverted:
-                st.warning(
-                    "No serologic equivalent, so these cannot be compared to a "
-                    "donor antigen and were left out: **"
-                    + ", ".join(unconverted)
-                    + "** — kept in the list they would match nothing, which "
-                      "reads as a negative crossmatch.")
-            if report.skipped:
-                with st.expander(f"{len(report.skipped)} rows not imported"):
-                    st.dataframe(
-                        [{"Row": s.source_row, "Reason": s.reason,
-                          "Content": s.content} for s in report.skipped],
-                        width="stretch", hide_index=True)
-            if converted and st.button("Use as recipient antibodies",
-                                       key="apply_ab", type="primary"):
-                st.session_state["antibody_text"] = "\n".join(
-                    f"{a.specificity},{a.mfi}" for a in converted)
-                st.rerun()
 
-with tab_raw:
+def luminex_raw_tab() -> None:
     st.markdown("### Luminex raw export")
-    st.markdown(
-        '<p class="hint">An xPONENT export carries bead regions and '
-        'fluorescence, no HLA. The kit\'s lot file (region → specificity) is '
-        'required as a second upload. Normalisation and cutoff follow your '
-        'laboratory SOP and the lot IFU; the defaults here are illustrative.</p>',
-        unsafe_allow_html=True)
-
-    raw_col, lot_col = st.columns(2)
-    raw_file = raw_col.file_uploader("xPONENT raw CSV", type=["csv", "txt"],
-                                     key="raw_file")
-    lot_file = lot_col.file_uploader("Bead lot file", type=UPLOAD_TYPES,
-                                     key="lot_file")
-
-    if raw_file and lot_file:
-        try:
-            run = parse_xponent_csv(
-                raw_file.getvalue().decode("utf-8-sig", errors="replace"))
-            bead_map = parse_bead_map(read_rows(lot_file))
-        except ValueError as exc:
-            st.error(str(exc))
-        else:
-            if not run.wells:
-                st.error("No wells found. Check for Location / Sample columns.")
-            elif not bead_map.specificities:
-                st.error("No bead regions and specificities found in the lot file.")
-            else:
-                st.info(f"Using block **{run.data_type}** "
-                        f"(blocks in file: {', '.join(run.available)}) · "
-                        f"{len(run.wells)} wells · "
-                        f"{len(bead_map.specificities)} mapped beads")
-
-                labels = [f"{w.location} — {w.sample}" for w in run.wells]
-                pick_col, ctrl_col, kind_col = st.columns(3)
-                sample_at = pick_col.selectbox("Sample well", range(len(labels)),
-                                               format_func=lambda i: labels[i])
-                control_choice = ctrl_col.selectbox(
-                    "Negative control serum well", ["(none)"] + labels,
-                    help="Required for NBG. Without it only BC is computed.")
-                value_kind = kind_col.selectbox(
-                    "Value to use", ["nbg", "bc", "raw"], format_func=lambda k:
-                    {"nbg": "NBG (normalised)", "bc": "BC (background-corrected)",
-                     "raw": "Raw MFI"}[k])
-
-                control = (None if control_choice == "(none)"
-                           else run.wells[labels.index(control_choice)].location)
-                try:
-                    beads = normalize_well(run, run.wells[sample_at].location,
-                                           bead_map, negative_serum=control)
-                except ValueError as exc:
-                    st.error(str(exc))
-                    beads = []
-
-                if beads:
-                    for problem in run_qc(beads, bead_map):
-                        st.warning(f"QC — {problem}")
-
-                    call = beads_to_antibodies(beads, value_kind, mfi_cutoff)
-                    st.success(f"**{len(call.antibodies)}** specificities at or "
-                               f"above {mfi_cutoff}")
-                    if call.antibodies:
-                        st.dataframe(
-                            [{"Antigen": a.specificity, value_kind.upper(): a.mfi}
-                             for a in call.antibodies],
-                            width="stretch", hide_index=True)
-                    if call.unconverted:
-                        st.warning("No serologic equivalent, left out: "
-                                   + ", ".join(call.unconverted))
-                    if call.excluded:
-                        with st.expander(f"{len(call.excluded)} beads excluded on QC"):
-                            st.write("\n".join(f"- {e}" for e in call.excluded))
-                    with st.expander("Bead detail"):
-                        st.dataframe([{
-                            "Region": b.bead_id,
-                            "Specificity": b.specificity or "—",
-                            "Role": b.role,
-                            "Raw": round(b.raw),
-                            "BC": None if b.bc is None else round(b.bc),
-                            "NBG": None if b.nbg is None else round(b.nbg),
-                            "Count": b.count,
-                            "Flags": "; ".join(b.flags) or "",
-                        } for b in beads], width="stretch",
-                            hide_index=True)
-                    if call.antibodies and st.button(
-                            "Use as recipient antibodies", key="apply_raw",
-                            type="primary"):
-                        st.session_state["antibody_text"] = "\n".join(
-                            f"{a.specificity},{a.mfi}" for a in call.antibodies)
-                        st.rerun()
-
-# --- step 2: review -------------------------------------------------------
-step("Step 2 — Check the inputs")
-
-donor_col, recipient_col, antibody_col = st.columns(3)
-
-with donor_col:
-    st.markdown("### Donor typing")
-    donor_text = st.text_area("Alleles, one per line", key="donor_text",
-                              height=210, label_visibility="collapsed")
-    st.markdown('<p class="hint">Alleles, one per line — e.g. A*02:01</p>',
-                unsafe_allow_html=True)
-
-with recipient_col:
-    st.markdown("### Recipient typing")
-    recipient_typing_text = st.text_area(
-        "Recipient alleles", key="recipient_text", height=210,
-        label_visibility="collapsed")
-    st.markdown('<p class="hint">Used for eplet mismatch. Leave empty to skip '
-                'that analysis.</p>', unsafe_allow_html=True)
-
-with antibody_col:
-    st.markdown("### Recipient antibodies")
-    antibody_text = st.text_area("Antibodies", key="antibody_text", height=210,
-                                 label_visibility="collapsed")
-    st.markdown('<p class="hint">specificity,MFI per line — e.g. B7,11200</p>',
-                unsafe_allow_html=True)
-
-# --- typing comparison -----------------------------------------------------
-st.markdown("### Typing comparison")
-sero_mode = st.radio(
-    "Serology display", ["brackets", "separate"], horizontal=True,
-    format_func={"brackets": "In brackets: *02:01:01 (A2)",
-                 "separate": "Separate serology table"}.get,
-    help="Try both; the comparison is the same, only the layout differs.")
-compare_level = "allele" if transplant == "hsct" else "antigen"
-parties = [("Recipient", [l.strip() for l in recipient_typing_text.splitlines() if l.strip()]),
-           ("Donor", [l.strip() for l in donor_text.splitlines() if l.strip()])]
-both = transplant == "hsct"
-if sero_mode == "brackets":
-    st.markdown(typing_table(parties, "brackets", compare_level, both),
-                unsafe_allow_html=True)
-else:
-    st.markdown("**Molecular typing**")
-    st.markdown(typing_table(parties, "allele", compare_level, both),
-                unsafe_allow_html=True)
-    st.markdown("**Serologic equivalents**")
-    st.markdown(typing_table(parties, "serology", "antigen", both),
-                unsafe_allow_html=True)
-legend = ('<span class="mono" style="background:#b3261e22;outline:1px solid #b3261e88;'
-          'padding:0 4px;border-radius:4px">donor typing the recipient lacks (HvG)</span>')
-if both:
-    legend += (' &nbsp; <span class="mono" style="background:#9a670022;outline:1px solid '
-               '#9a670088;padding:0 4px;border-radius:4px">recipient typing the donor '
-               'lacks (GvH)</span>')
-st.markdown(f'<p class="hint">{legend} · compared at the '
-            f'{"allele (2-field)" if compare_level == "allele" else "antigen"} level. '
-            'DQA1/DPA1/DPB1 have no serologic antigens; their antibodies are '
-            'compared allele to allele.</p>', unsafe_allow_html=True)
-
-# --- step 3: run ----------------------------------------------------------
-step("Step 3 — Result")
-
-if st.button("Run virtual crossmatch", type="primary", width="stretch"):
-    alleles = [line.strip() for line in donor_text.splitlines() if line.strip()]
-    if not alleles:
-        st.error("Enter at least one donor allele (e.g. A*02:01).")
-        st.stop()
-    donor = Donor("donor-input", alleles)
-
-    # Reuse the CSV parser from hla_vxm by adding the header row it expects.
-    csv_text = "specificity,mfi\n" + antibody_text.strip()
+    hint("An xPONENT export carries bead regions and fluorescence, no HLA. The "
+         "kit's lot file (⚙ Reference data) names each region. Normalisation and "
+         "cutoff follow your laboratory SOP and the lot IFU; the defaults here are "
+         "illustrative.")
+    if bead_map is None:
+        st.info("First load the kit's **bead lot file** in the ⚙ Reference data tab.")
+    raw_file = st.file_uploader("xPONENT raw CSV", type=["csv", "txt"], key="raw_file")
+    if not (raw_file and bead_map):
+        return
     try:
-        antibodies = load_antibodies_from_csv(csv_text)
-    except Exception as exc:  # noqa: BLE001 - surface any parse error to the user
-        st.error(f"Check the antibody format (e.g. B7,11200). Error: {exc}")
-        st.stop()
+        run = parse_xponent_csv(raw_file.getvalue().decode("utf-8-sig", errors="replace"))
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    if not run.wells:
+        st.error("No wells found. Check for Location / Sample columns.")
+        return
+    st.info(f"Using block **{run.data_type}** (blocks in file: "
+            f"{', '.join(run.available)}) · {len(run.wells)} wells · "
+            f"{len(bead_map.specificities)} mapped beads")
 
-    recipient_alleles = [line.strip() for line in recipient_typing_text.splitlines()
-                         if line.strip()]
-    recipient = Recipient("recipient-input", antibodies, recipient_alleles)
-    result = virtual_crossmatch(donor, recipient, mfi_cutoff)
-    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    labels = [f"{w.location} — {w.sample}" for w in run.wells]
+    pick_col, ctrl_col, kind_col = st.columns(3)
+    sample_at = pick_col.selectbox("Sample well", range(len(labels)),
+                                   format_func=lambda i: labels[i])
+    control_choice = ctrl_col.selectbox(
+        "Negative control serum well", ["(none)"] + labels,
+        help="Required for NBG. Without it only BC is computed.")
+    value_kind = kind_col.selectbox(
+        "Value to use", ["nbg", "bc", "raw"], format_func=lambda k:
+        {"nbg": "NBG (normalised)", "bc": "BC (background-corrected)",
+         "raw": "Raw MFI"}[k])
+    control = (None if control_choice == "(none)"
+               else run.wells[labels.index(control_choice)].location)
+    try:
+        beads = normalize_well(run, run.wells[sample_at].location, bead_map,
+                               negative_serum=control)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    if not beads:
+        return
 
-    # Any DSA makes it POSITIVE regardless of unmapped alleles. With no DSA,
-    # unmapped alleles mean we could not check part of the donor type, so the
-    # honest call is INDETERMINATE, never a green "compatible".
-    if result.result == "POSITIVE":
-        st.markdown(
-            '<div class="verdict pos">POSITIVE'
-            f'<span class="sub">Predicted incompatible — {len(result.hits)} '
-            'donor-specific antibody match(es)</span></div>',
-            unsafe_allow_html=True)
-    elif result.unmapped_alleles:
-        st.markdown(
-            '<div class="verdict ind">INDETERMINATE'
-            '<span class="sub">Some donor alleles could not be converted to '
-            'serologic antigens, so compatibility cannot be predicted</span></div>',
-            unsafe_allow_html=True)
-    else:
-        st.markdown(
-            '<div class="verdict neg">NEGATIVE'
-            '<span class="sub">Predicted compatible — no donor-specific '
-            'antibody above the cutoff</span></div>',
-            unsafe_allow_html=True)
+    for problem in run_qc(beads, bead_map):
+        st.warning(f"QC — {problem}")
+    call = beads_to_antibodies(beads, value_kind, mfi_cutoff)
+    st.success(f"**{len(call.antibodies)}** specificities at or above {mfi_cutoff}")
+    if call.antibodies:
+        st.dataframe([{"Antigen": a.specificity, value_kind.upper(): a.mfi}
+                      for a in call.antibodies], width="stretch", hide_index=True)
+    if call.unconverted:
+        st.warning("No serologic equivalent, left out: "
+                   + md_safe(", ".join(call.unconverted)))
+    if call.excluded:
+        with st.expander(f"{len(call.excluded)} beads excluded on QC"):
+            st.write("\n".join(f"- {md_safe(e)}" for e in call.excluded))
+    with st.expander("Bead detail"):
+        st.dataframe([{
+            "Region": b.bead_id, "Specificity": b.specificity or "—",
+            "Role": b.role, "Raw": round(b.raw),
+            "BC": None if b.bc is None else round(b.bc),
+            "NBG": None if b.nbg is None else round(b.nbg),
+            "Count": b.count, "Flags": "; ".join(b.flags) or "",
+        } for b in beads], width="stretch", hide_index=True)
+    if call.antibodies and st.button("Use as recipient antibodies →",
+                                     key="apply_raw", type="primary"):
+        # The whole panel (negatives included, QC failures out) for the
+        # eplet analysis; beads are named as alleles, so eplets can be read.
+        panel = []
+        for bead in beads:
+            number = bead.value(value_kind)
+            if (bead.role == "antigen" and bead.specificity and not bead.flags
+                    and number is not None):
+                panel.append(ImportedAntibody(bead.specificity, int(round(number)),
+                                              len(panel) + 1))
+        st.session_state["panel"] = AntibodyImport(panel, method="raw")
+        apply_input("antibody_text", "\n".join(
+            f"{a.specificity},{a.mfi}" for a in call.antibodies))
 
-    facts_left, facts_right = st.columns(2)
-    with facts_left:
-        st.markdown('<p class="factline">Donor serologic type<br><b class="mono">'
-                    + (", ".join(result.donor_antigens) or "—")
-                    + "</b></p>", unsafe_allow_html=True)
-    with facts_right:
-        st.markdown('<p class="factline">Unacceptable antigens '
-                    f'(MFI ≥ {mfi_cutoff})<br><b class="mono">'
-                    + (", ".join(sorted(ua)) or "none")
-                    + "</b></p>", unsafe_allow_html=True)
 
-    # --- match grade ------------------------------------------------------
-    st.markdown("#### Typing comparison")
-    if not recipient_alleles:
-        st.info("Enter the recipient's HLA typing to compare typings.")
-        score = compare_typing(donor, recipient, match_loci, match_level)
-        haplotypes = None
-    else:
-        score = compare_typing(donor, recipient, match_loci, match_level)
-        haplotypes = assess_haplotypes(score, relationship)
+with tab_data:
+    hint("Load this case's files. Each <b>Use as … →</b> button sends what was "
+         "read to <b>② Review</b>, where it can be checked and edited.")
+    with st.expander("🔒  Patient identifiers — used for matching only, never "
+                     "stored or exported", expanded=False):
+        hint("A report file can hold several patients. Type the identifiers of "
+             "the person you mean and only the matching report is used. They "
+             "live in this browser session's memory only: never written to "
+             "disk, logged, shown in results, exported, or read out of the "
+             "file — the file is only searched for what you type.")
+        st.warning("This page runs on a server. Typing a real identifier sends it "
+                   "to that server, even though nothing is kept. Use real patient "
+                   "data only where your institution has approved the hosting "
+                   "(e.g. run it locally: `streamlit run app.py`).")
+        id_recipient, id_donor = st.columns(2)
+        with id_recipient:
+            identifier_inputs("Recipient", "recipient")
+        with id_donor:
+            identifier_inputs("Donor", "donor")
+        if st.button("Clear identifiers"):
+            for slug in ("recipient", "donor"):
+                for key in ALL_ID_KEYS:
+                    st.session_state[f"id_{slug}_{key}"] = ""
+            st.rerun()
 
-        # Solid organ is reported as a mismatch count (ABDR 0-6); HSCT as an
-        # allele match grade (x/10) with both directions. Showing one
-        # convention per setting keeps the headline number unambiguous.
-        if transplant == "hsct":
-            grade_col, hvg_col, gvh_col = st.columns(3)
-            grade_col.markdown(
-                f'<p class="factline">Allele match grade<br>'
-                f'<b style="font-size:1.9rem">{score.label}</b></p>',
-                unsafe_allow_html=True)
-            gvh_col.markdown(
-                '<p class="factline">Graft-versus-host<br>'
-                f'<b style="font-size:1.9rem">{score.gvh_mismatches}</b> '
-                '<span class="hint">mismatch — GVHD direction</span></p>',
-                unsafe_allow_html=True)
-            hvg_col.markdown(
-                '<p class="factline">Host-versus-graft<br>'
-                f'<b style="font-size:1.9rem">{score.hvg_mismatches}</b> '
-                '<span class="hint">mismatch — graft failure direction</span></p>',
-                unsafe_allow_html=True)
+    sub_donor, sub_recipient, sub_ab, sub_raw = st.tabs(
+        ["🧬  Donor typing", "🧬  Recipient typing",
+         "🧪  Antibodies — report / export", "📈  Antibodies — Luminex raw"])
+    with sub_donor:
+        typing_tab("Donor", "donor_text", "donor")
+    with sub_recipient:
+        typing_tab("Recipient", "recipient_text", "recipient")
+    with sub_ab:
+        antibody_file_tab()
+    with sub_raw:
+        luminex_raw_tab()
+
+
+# --- ② review -------------------------------------------------------------------
+
+def load_example() -> None:
+    for key, (_, default) in DEMO_INPUTS.items():
+        st.session_state[key] = default
+    st.session_state.pop("panel", None)
+
+
+def clear_inputs() -> None:
+    for key in DEMO_INPUTS:
+        st.session_state[key] = ""
+    st.session_state.pop("panel", None)
+
+
+def convert_codes(key: str, target: str) -> None:
+    """Replace NMDP codes in one input box by their G or P code, where unique."""
+    out, kept = [], []
+    for entry in entries(key):
+        if is_mac(entry):
+            groups = typing_groups(entry)
+            code = groups.g_code if target == "G" else groups.p_code
+            out.append(code or entry)
+            if not code:
+                kept.append(entry)
         else:
-            mm_col, shared_col = st.columns(2)
-            mm_col.markdown(
-                '<p class="factline">Antigen mismatches<br>'
-                f'<b style="font-size:1.9rem">{score.hvg_mismatches}'
-                f'<span style="font-size:1.1rem">/{2 * len(score.scored)}</span></b> '
-                '<span class="hint">donor antigens the recipient lacks</span></p>',
+            out.append(entry)
+    st.session_state[key] = "\n".join(out)
+    st.session_state["_convert_note"] = (target, kept)
+
+
+def groups_section() -> None:
+    st.markdown("### NMDP codes · G / P groups · ambiguity")
+    rows, ambiguous = [], []
+    for label, key in (("Donor", "donor_text"), ("Recipient", "recipient_text")):
+        for entry in entries(key):
+            g = typing_groups(entry)
+            rows.append({"Party": label, "Typing": entry, "Kind": g.kind,
+                         "G group": g.g_code or (f"{len(g.g_groups)} possible"
+                                                 if g.g_groups else "—"),
+                         "P group": " / ".join(g.p_groups) or "—",
+                         "Serology": "/".join(g.serology) or "—",
+                         "Ambiguous": "⚠" if g.ambiguous else "",
+                         "Note": g.note})
+            if g.ambiguous or is_mac(entry):
+                ambiguous.append((label, g))
+    if not rows:
+        st.caption("No typing yet.")
+        return
+    if mac_table() is None and any(is_mac(r["Typing"]) for r in rows):
+        st.warning("NMDP codes found, but no code table is loaded — choose one in "
+                   "⚙ Reference data.")
+    show_all = st.toggle("Show every typing (off: NMDP codes and ambiguous entries only)",
+                         key="gp_show_all")
+    shown = rows if show_all else [r for r in rows if r["Ambiguous"] or
+                                   is_mac(r["Typing"])]
+    if shown:
+        st.dataframe(shown, width="stretch", hide_index=True)
+    else:
+        st.caption("No NMDP codes or ambiguous entries. Turn on the switch to see "
+                   "every typing at G / P level.")
+    for label, g in ambiguous:
+        with st.expander(f"{label} {g.entry} — ambiguity list "
+                         f"({len(g.alleles) or len(g.g_groups)} alleles/groups)"):
+            if g.alleles:
+                st.markdown("**Alleles** " + md_safe(", ".join(g.alleles)))
+            st.markdown("**P groups** " + md_safe(", ".join(g.p_groups) or "—"))
+            st.markdown(f"**G groups ({len(g.g_groups)})** "
+                        + md_safe(", ".join(g.g_groups) or "—"))
+            st.markdown("**Serology** " + ("/".join(g.serology) or "—"))
+    if any(is_mac(r["Typing"]) for r in rows) and mac_table():
+        c1, c2, c3 = st.columns([2, 1.3, 1.3])
+        target = c1.radio("Convert NMDP codes to", ["P", "G"], horizontal=True,
+                          format_func={"P": "P code", "G": "G code"}.get,
+                          key="convert_target")
+        c2.button("Convert donor", on_click=convert_codes,
+                  args=("donor_text", target), width="stretch")
+        c3.button("Convert recipient", on_click=convert_codes,
+                  args=("recipient_text", target), width="stretch")
+    note = st.session_state.pop("_convert_note", None)
+    if note:
+        target, kept = note
+        if kept:
+            st.warning(f"Kept as NMDP code — more than one {target} group, so no "
+                       "single code exists: " + md_safe(", ".join(kept)))
+        else:
+            st.success(f"NMDP codes replaced by {target} codes.")
+    hint("G group: identical antigen-recognition domain at the nucleotide level; "
+         "P group: identical protein there. A 2-field allele spans several G groups "
+         "(resolution, not ambiguity). Ambiguous = more than one P group or antigen. "
+         "G / P need the IPD-IMGT/HLA serology source.")
+
+
+with tab_review:
+    head, b1, b2 = st.columns([6, 1.3, 1.3])
+    head.markdown("### Inputs used for the analysis")
+    b1.button("Load example", on_click=load_example, width="stretch")
+    b2.button("Clear all", on_click=clear_inputs, width="stretch")
+    demo_left = [label for key, (label, default) in DEMO_INPUTS.items()
+                 if st.session_state.get(key) == default]
+    if demo_left:
+        st.warning("**Example data, not a patient:** " + ", ".join(demo_left)
+                   + " still hold the built-in demo values. Load or type real "
+                     "data first; loading a file clears the remaining examples.")
+
+    donor_col, recipient_col, antibody_col = st.columns(3)
+    with donor_col:
+        st.markdown("#### Donor typing")
+        st.text_area("Donor typing", key="donor_text", height=210,
+                     label_visibility="collapsed")
+        hint("One per line — allele (A*02:01), G code or serology (B38)")
+    with recipient_col:
+        st.markdown("#### Recipient typing")
+        st.text_area("Recipient typing", key="recipient_text", height=210,
+                     label_visibility="collapsed")
+        hint("Needed for match grade and eplets; may be empty")
+    with antibody_col:
+        st.markdown("#### Recipient antibodies")
+        st.text_area("Recipient antibodies", key="antibody_text", height=210,
+                     label_visibility="collapsed")
+        hint("specificity,MFI per line — e.g. B7,11200")
+
+    st.markdown("### Typing comparison")
+    sero_mode = st.radio(
+        "Serology display", ["brackets", "separate"], horizontal=True,
+        format_func={"brackets": "In brackets: *02:01:01 (A2)",
+                     "separate": "Separate serology table"}.get)
+    compare_level = "allele" if transplant == "hsct" else "antigen"
+    parties = [("Recipient", entries("recipient_text")), ("Donor", entries("donor_text"))]
+    both = transplant == "hsct"
+    if sero_mode == "brackets":
+        st.markdown(typing_table(parties, "brackets", compare_level, both),
+                    unsafe_allow_html=True)
+    else:
+        st.markdown("**Molecular typing**")
+        st.markdown(typing_table(parties, "allele", compare_level, both),
+                    unsafe_allow_html=True)
+        st.markdown("**Serologic equivalents**")
+        st.markdown(typing_table(parties, "serology", "antigen", both),
+                    unsafe_allow_html=True)
+    legend = ('<span class="mono" style="background:#b3261e22;outline:1px solid '
+              '#b3261e88;padding:0 4px;border-radius:4px">donor typing the '
+              'recipient lacks (HvG)</span>')
+    if both:
+        legend += (' &nbsp; <span class="mono" style="background:#9a670022;outline:'
+                   '1px solid #9a670088;padding:0 4px;border-radius:4px">recipient '
+                   'typing the donor lacks (GvH)</span>')
+    hint(f'{legend} · compared at the '
+         f'{"allele (2-field)" if compare_level == "allele" else "antigen"} level. '
+         'DQA1/DPA1/DPB1 have no serologic antigens; their antibodies are compared '
+         'at the vendor\'s level.')
+    groups_section()
+    hint("Results update automatically — open <b>③ Results</b>.")
+
+
+# --- the analysis (recomputed on every change; nothing to press) ------------------
+
+@dataclass
+class Analysis:
+    donor: Donor
+    recipient: Recipient
+    result: object
+    verdict: str
+    ua: dict
+    score: object
+    haplotypes: object
+    trace: list
+    eplets: object
+    antibody_eplets: object
+    no_allele_beads: list
+    interpretation: list
+
+
+def run_analysis() -> tuple[Analysis | None, str]:
+    donor_alleles = entries("donor_text")
+    if not donor_alleles:
+        return None, "Enter or load the donor typing (① Data or ② Review)."
+    try:
+        antibodies = load_antibodies_from_csv(
+            "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
+    except Exception as exc:  # noqa: BLE001 — surface any parse error to the user
+        return None, f"Check the antibody list format (e.g. B7,11200). Error: {exc}"
+    recipient_alleles = entries("recipient_text")
+    donor = Donor("donor", donor_alleles)
+    recipient = Recipient("recipient", antibodies, recipient_alleles)
+
+    result = virtual_crossmatch(donor, recipient, mfi_cutoff, chain_mode)
+    score = compare_typing(donor, recipient, match_loci, match_level)
+    haplotypes = assess_haplotypes(score, relationship) if recipient_alleles else None
+    eplets = (eplet_mismatch(donor, recipient, eplet_table or None)
+              if recipient_alleles else None)
+
+    antibody_eplets, no_allele = None, []
+    panel = st.session_state.get("panel")
+    if eplet_table and panel is not None and panel.antibodies:
+        beads, no_allele = beads_from_import(panel)
+        antibody_eplets = eplet_antibody_analysis(
+            beads, eplet_table, recipient_alleles, mfi_cutoff, donor_alleles)
+
+    return Analysis(
+        donor, recipient, result, crossmatch_verdict(result),
+        unacceptable_antigens(recipient, mfi_cutoff, chain_mode),
+        score, haplotypes, trace_typing(donor, recipient, mfi_cutoff, chain_mode),
+        eplets, antibody_eplets, no_allele,
+        interpret(result, score, transplant, relationship, haplotypes, eplets)), ""
+
+
+analysis, waiting_for = run_analysis()
+demo_inputs = [label for key, (label, default) in DEMO_INPUTS.items()
+               if st.session_state.get(key) == default]
+
+
+# --- status strip: where the case stands, at a glance ------------------------------
+
+def stage(title: str, value: str, css: str = "") -> str:
+    return (f'<div class="stage {css}"><span class="t">{title}</span>'
+            f'<span class="v">{value}</span></div>')
+
+
+with status_strip:
+    n_donor, n_recipient = len(entries("donor_text")), len(entries("recipient_text"))
+    n_ab = len(entries("antibody_text"))
+    data_css = "warn" if demo_inputs else ("ok" if n_donor else "")
+    data_value = (f"Donor {n_donor} · Recipient {n_recipient} · Antibodies {n_ab}"
+                  + (" · <b>example data</b>" if demo_inputs else ""))
+    if analysis:
+        css = {"POSITIVE": "pos", "NEGATIVE": "neg", "INDETERMINATE": "ind"}[analysis.verdict]
+        outside = sum(t.outside for t in analysis.trace)
+        result_value = (f"<b>{analysis.verdict}</b> · DSA {len(analysis.result.hits)}"
+                        + (f" · {outside} to review" if outside else ""))
+        report_value = ("comments added" if st.session_state.get("lab_comments", "").strip()
+                        else "ready to export")
+    else:
+        css, result_value, report_value = "", "waiting for data", "—"
+    st.markdown(
+        '<div class="flow">'
+        + stage("① Data", data_value, data_css) + '<span class="arrow">→</span>'
+        + stage("② Review", f"Cutoff {mfi_cutoff} · "
+                + ("HSCT " + grade if transplant == "hsct" else "Solid organ"), "ok"
+                if analysis else "") + '<span class="arrow">→</span>'
+        + stage("③ Result", result_value, css) + '<span class="arrow">→</span>'
+        + stage("④ Report", report_value, "ok" if analysis else "")
+        + "</div>", unsafe_allow_html=True)
+
+
+# --- ③ results ----------------------------------------------------------------------
+
+def verdict_banner(verdict: str, hits: int) -> None:
+    css = {"POSITIVE": "pos", "NEGATIVE": "neg", "INDETERMINATE": "ind"}[verdict]
+    sub = VERDICT_TEXT[verdict] + (f" ({hits} match(es))" if hits else "")
+    st.markdown(f'<div class="verdict {css}">{verdict}'
+                f'<span class="sub">{html.escape(sub)}</span></div>',
                 unsafe_allow_html=True)
-            shared_col.markdown(
-                '<p class="factline">Shared antigens<br>'
-                f'<b style="font-size:1.9rem">{score.matched}'
-                f'<span style="font-size:1.1rem">/{score.total}</span></b></p>',
-                unsafe_allow_html=True)
 
-        st.dataframe([
-            {
-                "Locus": c.gene,
-                "Recipient": " / ".join(c.recipient) or "—",
-                "Donor": " / ".join(c.donor) or "—",
-                "Shared": " / ".join(c.shared) or "—",
-                "HvG (donor-only)": ", ".join(c.hvg) or "—",
-                "GvH (recipient-only)": ", ".join(c.gvh) or "—",
-                "Direction": c.direction,
-            }
-            for c in score.comparisons
-        ], width="stretch", hide_index=True)
 
-        if score.unidirectional:
-            st.warning(
-                "Unidirectional mismatch at "
-                + ", ".join(f"{c.gene} ({c.direction})"
-                            for c in score.unidirectional)
-                + " — one party is homozygous there, so the mismatch exists in "
-                  "one direction only. A single mismatch count hides this.")
-
-        # --- haplotype sharing -------------------------------------------
-        if relationship != "unrelated" and haplotypes:
-            st.markdown("#### Haplotype sharing")
-            shared_label = {2: "Two shared haplotypes (HLA-identical)",
-                            1: "One shared haplotype (haploidentical)",
-                            0: "No fully shared haplotype"}.get(
-                                haplotypes.haplotypes_shared, "Unclear")
-            st.markdown(
-                f'<p class="factline"><b>{shared_label}</b><br>'
-                f'<span class="hint">{haplotypes.summary}</span></p>',
-                unsafe_allow_html=True)
-            st.dataframe([
-                {
-                    "Locus": c.gene,
-                    "Shared alleles": c.matched,
-                    "Haplotype pattern": {2: "both", 1: "one", 0: "none"}[c.matched],
-                    "Recipient": " / ".join(c.recipient) or "—",
-                    "Donor": " / ".join(c.donor) or "—",
-                }
-                for c in score.scored
-            ], width="stretch", hide_index=True)
-            if haplotypes.consistent is False:
-                st.error(haplotypes.notes[0])
-            for note in haplotypes.notes[1 if haplotypes.consistent is False else 0:]:
-                st.caption(note)
-
-    if result.hits:
-        st.markdown("#### Donor-specific antibodies (DSA)")
-        st.dataframe([
-            {
-                "Donor antigen": h.donor_antigen,
-                "Antibody": f"anti-{h.matched_specificity}",
-                "MFI": h.mfi,
-                "Match": h.match_level,
-            }
-            for h in result.hits
-        ], width="stretch", hide_index=True)
+def crossmatch_section(a: Analysis) -> None:
+    facts_left, facts_right = st.columns(2)
+    facts_left.markdown('<p class="factline">Donor serologic type<br><b class="mono">'
+                        + (", ".join(a.result.donor_antigens) or "—")
+                        + "</b></p>", unsafe_allow_html=True)
+    facts_right.markdown('<p class="factline">Unacceptable antigens '
+                         f'(MFI ≥ {mfi_cutoff})<br><b class="mono">'
+                         + (", ".join(vendor_name(u) for u in sorted(a.ua)) or "none")
+                         + "</b></p>", unsafe_allow_html=True)
+    st.markdown("#### Donor-specific antibodies (DSA)")
+    if a.result.hits:
+        st.dataframe([{
+            "Donor antigen": h.donor_antigen,
+            "Antibody": "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
+            "MFI": h.mfi,
+            "Match": h.match_level,
+        } for h in a.result.hits], width="stretch", hide_index=True)
     else:
         st.info("No donor-specific antibodies above the cutoff.")
+    if a.result.unmapped_alleles:
+        st.warning("Unmapped donor typing (indeterminate): "
+                   + md_safe(", ".join(a.result.unmapped_alleles))
+                   + " — see the Typing trace tab for the comparisons still possible.")
+    for note in a.result.serology_notes:
+        st.info(md_safe(note))
+    st.caption(f"Serology source: {a.result.serology_source}")
 
-    if result.unmapped_alleles:
-        st.warning("Unmapped alleles (indeterminate): "
-                   + ", ".join(result.unmapped_alleles))
-    for note in result.serology_notes:
-        st.info(note)
-    st.caption(f"Serology source: {result.serology_source}")
 
-    # --- eplet mismatch (HLAMatchmaker principle) -------------------------
-    st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker-style)")
-    em = None
-    if not recipient_alleles:
-        st.info("Enter the recipient's HLA typing above to compare eplets.")
+def trace_section(a: Analysis) -> None:
+    hint("Each donor entry: G code (or allele) → serology → the antibody list, "
+         "directly or through its broad antigen.")
+    st.dataframe([{
+        "Donor typing": t.entry,
+        "Read as": t.resolved_as,
+        "Serology": t.serology or "—",
+        "Broad": t.broad or "",
+        "Antibodies (MFI)": ", ".join(t.antibodies) or "—",
+        "Status": "⚠ " + t.status if t.outside else t.status,
+    } for t in a.trace], width="stretch", hide_index=True)
+    outside = [t for t in a.trace if t.outside]
+    if outside:
+        st.markdown(f"**{len(outside)} typing entries left the G code → serology "
+                    "path** — reason and the comparisons still possible:")
+    for t in outside:
+        leads = [p for p in t.paths if p.antibodies]
+        with st.expander(f"{t.entry} — {t.reason}" + (" · possible DSA" if leads else ""),
+                         expanded=bool(leads)):
+            if t.paths:
+                st.dataframe([{
+                    "Path": p.route, "Looked up": p.via,
+                    "Serology": p.antigen or "—",
+                    "Antibodies (MFI)": ", ".join(p.antibodies) or "none",
+                } for p in t.paths], width="stretch", hide_index=True)
+            else:
+                st.caption("No other comparison path.")
+            if leads:
+                st.warning("A path reaches an antibody above the cutoff. This is a "
+                           "lead to review, not a call: the entry stays "
+                           "indeterminate in the crossmatch.")
+    st.caption("Antibodies are compared by the vendor's serologic names: the bead "
+               "panel is defined in them and deceased donors are reported in "
+               "serology. Molecular names are shown, not compared.")
+
+
+def match_section(a: Analysis) -> None:
+    score, haplotypes = a.score, a.haplotypes
+    if not a.recipient.alleles:
+        st.info("Enter the recipient's HLA typing to compare typings.")
+        return
+    if transplant == "hsct":
+        grade_col, hvg_col, gvh_col = st.columns(3)
+        grade_col.metric("Allele match grade", score.label)
+        gvh_col.metric("Graft-versus-host mismatches", score.gvh_mismatches,
+                       help="GVHD direction")
+        hvg_col.metric("Host-versus-graft mismatches", score.hvg_mismatches,
+                       help="Graft failure direction")
     else:
-        em = eplet_mismatch(donor, recipient)
-        st.dataframe([
-            {
-                "Locus": r.locus,
-                "Antigen MM": r.antigen_mismatches,
-                "Eplet MM": r.eplet_mismatches,
-                "Risk": r.risk,
-                "Mismatched eplets": ", ".join(r.mismatched_eplets) or "—",
-            }
-            for r in em.loci
-        ], width="stretch", hide_index=True)
-        if em.unmapped_alleles:
-            st.warning("No eplet data — affected loci are indeterminate: "
-                       + ", ".join(em.unmapped_alleles))
-        st.markdown(
-            '<p class="hint">A donor eplet counts as a mismatch only if the '
-            'recipient carries it on none of their own same-class alleles. '
-            'Eplet tables and risk cut-offs here are illustrative teaching '
-            'data, not the HLA Eplet Registry; real use requires registry data '
-            'and locally validated thresholds.</p>', unsafe_allow_html=True)
+        mm_col, shared_col = st.columns(2)
+        mm_col.metric("Antigen mismatches",
+                      f"{score.hvg_mismatches}/{2 * len(score.scored)}",
+                      help="Donor antigens the recipient lacks")
+        shared_col.metric("Shared antigens", f"{score.matched}/{score.total}")
+    st.dataframe([{
+        "Locus": c.gene,
+        "Recipient": " / ".join(c.recipient) or "—",
+        "Donor": " / ".join(c.donor) or "—",
+        "Shared": " / ".join(c.shared) or "—",
+        "HvG (donor-only)": ", ".join(c.hvg) or "—",
+        "GvH (recipient-only)": ", ".join(c.gvh) or "—",
+        "Direction": c.direction,
+    } for c in score.comparisons], width="stretch", hide_index=True)
+    if score.unidirectional:
+        st.warning("Unidirectional mismatch at "
+                   + ", ".join(f"{c.gene} ({c.direction})" for c in score.unidirectional)
+                   + " — one party is homozygous there, so the mismatch exists in "
+                     "one direction only. A single mismatch count hides this.")
+    if relationship != "unrelated" and haplotypes:
+        st.markdown("#### Haplotype sharing")
+        shared_label = {2: "Two shared haplotypes (HLA-identical)",
+                        1: "One shared haplotype (haploidentical)",
+                        0: "No fully shared haplotype"}.get(
+                            haplotypes.haplotypes_shared, "Unclear")
+        st.markdown(f'<p class="factline"><b>{shared_label}</b><br>'
+                    f'<span class="hint">{haplotypes.summary}</span></p>',
+                    unsafe_allow_html=True)
+        st.dataframe([{
+            "Locus": c.gene, "Shared alleles": c.matched,
+            "Haplotype pattern": {2: "both", 1: "one", 0: "none"}[c.matched],
+            "Recipient": " / ".join(c.recipient) or "—",
+            "Donor": " / ".join(c.donor) or "—",
+        } for c in score.scored], width="stretch", hide_index=True)
+        if haplotypes.consistent is False:
+            st.error(haplotypes.notes[0])
+        for note in haplotypes.notes[1 if haplotypes.consistent is False else 0:]:
+            st.caption(note)
 
-    # --- interpretation ---------------------------------------------------
-    st.markdown("#### Interpretation")
-    for line in interpret(result, score, transplant, relationship,
-                          haplotypes, em):
-        st.markdown(f'<p class="factline">• {line}</p>', unsafe_allow_html=True)
+
+def eplet_section(a: Analysis) -> None:
+    st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker principle)")
+    if a.eplets is None:
+        st.info("Enter the recipient's HLA typing to compare eplets.")
+    else:
+        st.dataframe([{
+            "Locus": r.locus, "Antigen MM": r.antigen_mismatches,
+            "Eplet MM": r.eplet_mismatches, "Risk": r.risk,
+            "Mismatched eplets": ", ".join(r.mismatched_eplets) or "—",
+        } for r in a.eplets.loci], width="stretch", hide_index=True)
+        if a.eplets.unmapped_alleles:
+            st.warning("No eplet data — affected loci are indeterminate: "
+                       + md_safe(", ".join(a.eplets.unmapped_alleles)))
+        table_note = ("the laboratory's eplet table (⚙ Reference data)" if eplet_table
+                      and not eplet_label.startswith("illustrative")
+                      else "the built-in ILLUSTRATIVE demo table — load the lab's "
+                           "table in ⚙ Reference data")
+        hint("A donor eplet counts as a mismatch only if the recipient carries it on "
+             f"none of their own same-class alleles. Eplets from {table_note}. "
+             "The risk cut-offs are illustrative, not locally validated.")
+
+    st.markdown("#### Antibody epitope (eplet) analysis")
+    ea = a.antibody_eplets
+    if not eplet_table:
+        st.info("Choose an eplet table in ⚙ Reference data to analyse which eplets "
+                "the positive beads share.")
+        return
+    if ea is None:
+        st.info("Import the antibody result file or Luminex raw data in ① Data "
+                "(the full bead panel, negatives included) and press "
+                "“Use as recipient antibodies”.")
+        return
+    if eplet_label.startswith("illustrative"):
+        st.warning("Demo eplet table — illustrative only.")
+    shown = ([c for c in ea.candidates if c.consistent]
+             + [c for c in ea.candidates if not c.consistent])
+    if shown:
+        st.dataframe([{
+            "Eplet": c.eplet, "Class": c.hla_class,
+            "Explains": "✓" if c.explains else "",
+            "Positive beads": f"{len(c.positive_beads)}: " + ", ".join(c.positive_beads),
+            "Also on negative beads": ", ".join(c.negative_beads) or "—",
+            "Weakest positive MFI": c.min_mfi,
+        } for c in shown], width="stretch", hide_index=True)
+    else:
+        st.info("No positive bead carries an eplet foreign to the recipient.")
+    if ea.unexplained:
+        st.warning("Positive beads no consistent eplet explains (allele-specific, "
+                   "or several eplets): " + md_safe(", ".join(ea.unexplained)))
+    if ea.donor_hits:
+        st.markdown("**Donor alleles carrying an antibody eplet**")
+        st.dataframe([{"Donor allele": al, "Eplet": e,
+                       "Seen on positive beads": ", ".join(b)}
+                      for al, e, b in ea.donor_hits], width="stretch", hide_index=True)
+    for label, items in (
+            ("Beads without an allele name (vendor serology only), not analysed",
+             a.no_allele_beads),
+            ("Bead alleles missing from the eplet table, not analysed", ea.no_data),
+            ("Recipient alleles missing from the table — their self eplets are "
+             "unknown, so a self eplet could be proposed", ea.self_missing),
+            ("Donor entries without eplet data", ea.donor_no_data)):
+        if items:
+            st.caption(f"{label}: " + md_safe(", ".join(items)))
+    hint("Candidate = an eplet on a positive bead and on none of the recipient's own "
+         "alleles. ✓ marks the fewest eplets, carried only by positive beads, that "
+         "cover the positive panel. An eplet also on negative beads cannot alone "
+         "explain the reactivity. An interpretation aid for review, not a call.")
+
+
+with tab_results:
+    if analysis is None:
+        st.info(waiting_for)
+    else:
+        if demo_inputs:
+            st.warning("These results include the built-in **example data** ("
+                       + ", ".join(demo_inputs) + ") — not a patient.")
+        verdict_banner(analysis.verdict, len(analysis.result.hits))
+        outside = [t for t in analysis.trace if t.outside]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("DSA", len(analysis.result.hits))
+        m2.metric("Strongest DSA MFI",
+                  max((h.mfi for h in analysis.result.hits), default="—"))
+        if transplant == "hsct":
+            m3.metric("Match grade", analysis.score.label if analysis.recipient.alleles
+                      else "—")
+        else:
+            m3.metric("Antigen mismatches",
+                      f"{analysis.score.hvg_mismatches}/{2 * len(analysis.score.scored)}"
+                      if analysis.recipient.alleles else "—")
+        m4.metric("Typings to review", len(outside),
+                  help="Typing entries that left the G code → serology path")
+
+        r1, r2, r3, r4 = st.tabs(["Crossmatch & DSA",
+                                  f"Typing trace{' ⚠' if outside else ''}",
+                                  "Match grade", "Eplets"])
+        with r1:
+            crossmatch_section(analysis)
+        with r2:
+            trace_section(analysis)
+        with r3:
+            match_section(analysis)
+        with r4:
+            eplet_section(analysis)
+        hint("Next: <b>④ Interpretation & export</b> — review the interpretation, "
+             "add comments, download PDF / XML.")
+
+
+# --- ④ interpretation & export -----------------------------------------------------
+
+def report_settings() -> list[tuple[str, str]]:
+    rows = [
+        ("Transplant type", "HSCT" if transplant == "hsct" else "Solid organ"),
+        ("Donor relationship", relationship.capitalize()),
+        ("Match grade" if transplant == "hsct" else "Loci compared", grade),
+        ("MFI cutoff", str(mfi_cutoff)),
+        ("DQ / DP antibodies", {"separate": "each chain separately",
+                                "complex": "heterodimer (both chains)"}[chain_mode]),
+        ("Serology source", serology_source()),
+        ("Eplet table", eplet_label if eplet_table else
+         "none (eplet mismatch used the illustrative demo table)"),
+    ]
+    if demo_inputs:
+        rows.append(("Input data", "INCLUDES BUILT-IN EXAMPLE DATA: "
+                     + ", ".join(demo_inputs)))
+    return rows
+
+
+def crossmatch_report() -> None:
+    if analysis is None:
+        st.info(waiting_for)
+    else:
+        left, right = st.columns([3, 2], gap="large")
+        with left:
+            verdict_banner(analysis.verdict, len(analysis.result.hits))
+            st.markdown("### Interpretation")
+            for line in analysis.interpretation:
+                st.markdown(f'<p class="factline">• {html.escape(line)}</p>',
+                            unsafe_allow_html=True)
+            outside = [t for t in analysis.trace if t.outside]
+            if outside:
+                st.markdown(f'<p class="factline">• {len(outside)} donor typing '
+                            'entr(ies) left the G code → serology path and need '
+                            'review (③ Results → Typing trace).</p>',
+                            unsafe_allow_html=True)
+            st.markdown("### Laboratory comments")
+            st.text_area(
+                "Comments", key="lab_comments", height=150,
+                label_visibility="collapsed",
+                placeholder="Reviewer's interpretation, follow-up, physical "
+                            "crossmatch plan …")
+            st.caption("Do not type patient identifiers here: the exported report "
+                       "is designed to carry none.")
+        with right:
+            st.markdown("### Export")
+            report = build_report(
+                result=analysis.result, settings=report_settings(),
+                donor_typing=analysis.donor.alleles,
+                recipient_typing=analysis.recipient.alleles,
+                antibodies=analysis.recipient.antibodies, mfi_cutoff=mfi_cutoff,
+                score=analysis.score if analysis.recipient.alleles else None,
+                transplant=transplant, haplotypes=analysis.haplotypes,
+                trace=analysis.trace, eplets=analysis.eplets,
+                antibody_eplets=analysis.antibody_eplets,
+                interpretation=analysis.interpretation
+                + ([f"{len(outside)} donor typing entries left the G code -> "
+                    "serology path and need review."] if outside else []),
+                comments=st.session_state.get("lab_comments", ""))
+            stamp = report.generated[:16].replace("-", "").replace(":", "").replace("T", "_")
+            if demo_inputs:
+                st.warning("The report will be marked as containing example data.")
+            try:
+                st.download_button("⬇  Download PDF report", report_to_pdf(report),
+                                   file_name=f"vxm_report_{stamp}.pdf",
+                                   mime="application/pdf", type="primary",
+                                   width="stretch")
+            except RuntimeError as exc:
+                st.error(str(exc))
+            st.download_button("⬇  Download XML", report_to_xml(report),
+                               file_name=f"vxm_report_{stamp}.xml",
+                               mime="application/xml", width="stretch")
+            hint("Built in memory from the current results. Contents: settings, "
+                 "typings with serology, antibodies, DSA, typing trace, match "
+                 "grade, eplets, interpretation and your comments. No patient "
+                 "identifiers.")
+            with st.expander("Report settings"):
+                st.dataframe([{"Setting": k, "Value": v} for k, v in report.settings],
+                             width="stretch", hide_index=True)
+
+
+ID_LABELS = dict(ID_FIELDS + (UNOS_FIELD,))
+
+
+def typing_report_tab() -> None:
+    hint("One person's HLA typing at allele, G group, P group and serologic level, "
+         "with NMDP codes expanded and an ambiguity list. For the recipient, the "
+         "positive antibody specificities and the cPRA are added.")
+    party = st.radio("Report for", ["Recipient", "Donor"], horizontal=True,
+                     key="typing_party")
+    slug = party.lower()
+    typed = entries(f"{slug}_text")
+    if not typed:
+        st.info(f"Enter or load the {slug}'s typing first (① Data or ② Review).")
+        return
+
+    left, right = st.columns([3, 2], gap="large")
+    with right:
+        st.markdown("#### Identification on the report")
+        ids = {k: v for k, v in identifiers(slug).items() if v.strip()}
+        include = st.checkbox(
+            "Print the identifiers typed in ① Data on this report",
+            key=f"typing_ids_{slug}",
+            help="Only what you typed in the Patient identifiers box; nothing is "
+                 "read from a file. They go into this PDF only — never the "
+                 "crossmatch export, the file name, a log or the disk.")
+        if include and not ids:
+            st.warning("No identifiers typed for the "
+                       f"{slug} yet (① Data → Patient identifiers).")
+        elif include:
+            st.caption("Will print: " + ", ".join(ID_LABELS[k] for k in ids))
+            st.warning("The downloaded PDF then holds patient information: "
+                       "handle it under your institution's policy.")
+        cpra, cpra_basis = None, ""
+        if party == "Recipient":
+            st.markdown("#### cPRA")
+            cpra = st.number_input(
+                "cPRA (%)", min_value=0.0, max_value=100.0, value=None, step=0.01,
+                format="%.2f", key="cpra_value",
+                help="Calculated outside this tool (e.g. the UNOS/OPTN cPRA "
+                     "calculator) from the unacceptable antigens below.")
+            cpra_basis = st.text_input(
+                "Basis", key="cpra_basis",
+                placeholder="e.g. OPTN cPRA calculator, entered 2026-12-03")
+            positives = [a for a in load_antibodies_from_csv(
+                "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
+                if a.mfi >= mfi_cutoff]
+            st.caption(f"Unacceptable antigens (MFI ≥ {mfi_cutoff}), to enter in "
+                       "the calculator:")
+            st.code(", ".join(vendor_name(a.specificity) for a in positives) or "none",
+                    language=None)
+        st.text_area("Comments", key=f"typing_comments_{slug}", height=90)
+
+    report = build_typing_report(
+        party, typed,
+        settings=[("Serology source", serology_source()),
+                  ("NMDP code table", mac_table().label if mac_table() else "none loaded")]
+        + ([("Donor type", "Deceased" if deceased_donor() else "Living")]
+           if party == "Donor" else [])
+        + ([("MFI cutoff", str(mfi_cutoff))] if party == "Recipient" else [])
+        + ([("Input data", "BUILT-IN EXAMPLE DATA")]
+           if any(st.session_state.get(k) == d and k in (f"{slug}_text", "antibody_text")
+                  for k, (_, d) in DEMO_INPUTS.items()) else []),
+        identification=[(ID_LABELS[k], v) for k, v in ids.items()] if include else None,
+        antibodies=(load_antibodies_from_csv(
+            "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
+            if party == "Recipient" else None),
+        mfi_cutoff=mfi_cutoff if party == "Recipient" else None,
+        cpra=cpra, cpra_basis=cpra_basis,
+        comments=st.session_state.get(f"typing_comments_{slug}", ""))
+
+    with left:
+        st.markdown(f"#### {party} typing — preview")
+        st.dataframe([{
+            "Locus": r.locus, "Typing": r.entry or "—", "G group": r.g_group,
+            "P group": r.p_group, "Serology": r.serology, "Note": r.note,
+        } for r in report.rows], width="stretch", hide_index=True,
+            height=min(38 + 35 * len(report.rows), 560))
+        for note in report.notes:
+            st.warning("Not in the table: " + md_safe(note))
+        if report.antibodies:
+            st.caption("Positive specificities: " + ", ".join(
+                f"{n} ({m})" for _, n, m in report.antibodies))
+        if report.ambiguities:
+            st.caption(f"Ambiguity list: {len(report.ambiguities)} entr(ies) — see "
+                       "② Review for the full lists.")
+    stamp = report.generated[:16].replace("-", "").replace(":", "").replace("T", "_")
+    with right:
+        try:
+            st.download_button("⬇  Download typing report (PDF)",
+                               typing_report_to_pdf(report),
+                               file_name=f"hla_typing_{slug}_{stamp}.pdf",
+                               mime="application/pdf", type="primary",
+                               width="stretch")
+        except RuntimeError as exc:
+            st.error(str(exc))
+
+
+with tab_report:
+    sub_xm, sub_typing = st.tabs(["Crossmatch report", "Typing report"])
+    with sub_xm:
+        crossmatch_report()
+    with sub_typing:
+        typing_report_tab()

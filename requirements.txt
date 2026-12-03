@@ -1,6 +1,8 @@
 streamlit
 openpyxl
 pdfplumber
+# PDF report export.
+reportlab
 # Allele -> serology from the current IPD-IMGT/HLA release (stdlib only).
 # After install, run `hla-sero update` once to download a release.
 hla-serologic-converter @ git+https://github.com/bluebut11-EO/hla-serologic-converter.git

@@ -183,8 +183,11 @@ class SerologyCall:
     allele: str
     antigen: str | None            # None -> no antigen (see status)
     broad: str | None = None       # broad parent when the antigen is a split
-    status: str = "mapped"         # "mapped" | "assumed" | "null" | "unmapped"
+    status: str = "mapped"         # "mapped" | "assumed" | "null" | "ambiguous" |
+                                   # "not-found" | "no-equivalent" | "unmapped"
     note: str = ""
+    candidates: tuple[str, ...] = ()   # antigens an ambiguous name could be
+    resolved_as: str = ""          # "G group (161 alleles)", "exact allele", ...
 
 
 class SerologyUnavailable(RuntimeError):
@@ -197,10 +200,17 @@ class BuiltinSerology:
 
     def call(self, allele: str) -> SerologyCall:
         antigen = SEROLOGIC_EQUIVALENTS.get(allele)
+        resolved = "exact allele"
+        if antigen is None and "*" in allele:
+            # The table is 2-field; a G group is named after its first allele.
+            short = two_field(allele.rstrip("G"))
+            antigen = SEROLOGIC_EQUIVALENTS.get(short)
+            resolved = f"read as {short}"
         if antigen is None:
-            return SerologyCall(allele, None, status="unmapped",
+            return SerologyCall(allele, None, status="not-found",
                                 note="not in the built-in table")
-        return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen))
+        return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen),
+                            resolved_as=resolved)
 
     def broad(self, prefix: str, number: str) -> str | None:
         return SPLIT_TO_BROAD.get(prefix + number)
@@ -231,12 +241,16 @@ class ImgtSerology:
         if r.status in ("mapped", "assumed"):
             broad = r.broad if r.broad and r.broad != r.equivalent else None
             note = "WMDA 'assumed' serology" if r.status == "assumed" else ""
-            return SerologyCall(allele, r.equivalent, broad, r.status, note)
+            return SerologyCall(allele, r.equivalent, broad, r.status, note,
+                                resolved_as=r.resolved_as)
         if r.status == "null":
             return SerologyCall(allele, None, status="null",
-                                note="null allele, not expressed")
-        reason = r.status + (f": {r.note}" if r.note else "")
-        return SerologyCall(allele, None, status="unmapped", note=reason)
+                                note="null allele, not expressed",
+                                resolved_as=r.resolved_as)
+        candidates = tuple(r.equivalent.split("/")) if r.status == "ambiguous" else ()
+        return SerologyCall(allele, None, status=r.status or "unmapped",
+                            note=r.note, candidates=candidates,
+                            resolved_as=r.resolved_as)
 
     def broad(self, prefix: str, number: str) -> str | None:
         parent = self._db.split_broad.get((prefix, number))
@@ -295,6 +309,73 @@ def use_imgt_serology(release: str | None = None, *,
     return _serology.name
 
 
+# The four IPD-IMGT/HLA WMDA files hla-sero reads (hla_sero.wmda.FILES).
+WMDA_FILES = ("rel_dna_ser.txt", "rel_ser_ser.txt", "hla_nom_g.txt", "hla_nom_p.txt")
+
+
+def wmda_files_from_uploads(uploads: list[tuple[str, bytes]]) -> dict[str, bytes]:
+    """Uploaded files (loose, or inside a .zip) -> {WMDA file name: bytes}.
+
+    Matching is by base name, so a zip of the whole release folder works.
+    Anything that is not one of WMDA_FILES is ignored.
+    """
+    import zipfile
+    found: dict[str, bytes] = {}
+    for name, data in uploads:
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for member in archive.namelist():
+                    base = member.rsplit("/", 1)[-1]
+                    if base in WMDA_FILES:
+                        found[base] = archive.read(member)
+        elif name.rsplit("/", 1)[-1] in WMDA_FILES:
+            found[name.rsplit("/", 1)[-1]] = data
+    return found
+
+
+def use_imgt_files(files: dict[str, bytes]) -> str:
+    """Switch to IPD-IMGT/HLA serology read from UPLOADED WMDA files.
+
+    For a lab that keeps its own validated release (or works offline, as a
+    desktop install will). These are public reference files, not patient
+    data: they are written to a temporary folder only because hla-sero reads
+    from a folder, and the folder is deleted as soon as they are loaded.
+    The same content is loaded once (cached by its hash).
+    """
+    import hashlib
+    import tempfile
+    global _serology
+    missing = [name for name in WMDA_FILES if name not in files]
+    if missing:
+        raise SerologyUnavailable("missing WMDA file(s): " + ", ".join(missing))
+    try:
+        from hla_sero import wmda
+    except ImportError as exc:
+        raise SerologyUnavailable(
+            "hla-serologic-converter is not installed "
+            "(pip install -r requirements.txt)") from exc
+
+    digest = hashlib.sha256()
+    for name in WMDA_FILES:
+        digest.update(files[name])
+    key = "upload:" + digest.hexdigest()
+    if key not in _imgt_loaded:
+        with tempfile.TemporaryDirectory(prefix="hla_vxm_wmda_") as folder:
+            for name in WMDA_FILES:
+                with open(f"{folder}/{name}", "wb") as fh:
+                    fh.write(files[name])
+            try:
+                db = wmda.load(folder)
+            except (OSError, ValueError, IndexError) as exc:
+                raise SerologyUnavailable(
+                    f"could not read the uploaded WMDA files ({exc})") from exc
+        backend = ImgtSerology(db)
+        backend.name = f"IPD-IMGT/HLA {db.version} (uploaded WMDA files)"
+        _imgt_loaded[key] = backend
+    _serology = _imgt_loaded[key]
+    return _serology.name
+
+
 # A typing entry that is already serologic, as UNet reports class I/II
 # ("A11", "Cw12", "DR52", "DQ2"). Prefix -> the label both sources use.
 _SEROLOGY_ENTRY_RE = re.compile(r"^(?:HLA-)?(CW|C|DR|DQ|DP|A|B)(\d{1,4})$", re.IGNORECASE)
@@ -325,7 +406,252 @@ def allele_to_serology(allele: str) -> SerologyCall:
         prefix = _SEROLOGY_PREFIXES[_SEROLOGY_ENTRY_RE.match(allele.strip()).group(1).upper()]
         return SerologyCall(antigen, antigen,
                             _serology.broad(prefix, antigen[len(prefix):]))
-    return _serology.call(normalize_allele(allele))
+    name = normalize_allele(allele)
+    if is_mac(name):
+        return _mac_serology(name)
+    return _serology.call(name)
+
+
+# ---------------------------------------------------------------------------
+# 1b. NMDP allele codes (MAC) and G / P groups
+# ---------------------------------------------------------------------------
+# An NMDP multiple allele code stands for a list of alleles: "A*02:AB" is
+# A*02:01 or A*02:02. NMDP publishes the code table (numer.v3.txt, zipped)
+# and ADDS codes continuously; a code's meaning never changes once issued,
+# so an older table is never wrong, only incomplete (a new code reads as
+# unknown). The table is a public reference file, loaded explicitly: by
+# download_mac_table() (network) or from an uploaded copy.
+
+NMDP_MAC_URL = "https://hml.nmdp.org/mac/files/numer.v3.zip"
+MAC_RE = re.compile(r"^(?:HLA-)?([A-Z]+\d?)\*(\d{2,3}):([A-Z]{2,5})$", re.IGNORECASE)
+_MAC_LINE_RE = re.compile(r"^\*?\s*([A-Z]{2,5})\s+([0-9:/A-Z]*\d[0-9:/A-Z]*)\s*$")
+
+
+@dataclass
+class MacTable:
+    codes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    updated: str = ""              # the file's "LAST UPDATED" line, if any
+    source: str = ""
+
+    @property
+    def label(self) -> str:
+        when = f", updated {self.updated}" if self.updated else ""
+        return f"NMDP codes: {len(self.codes):,}{when} ({self.source})"
+
+
+def parse_mac_table(text: str, source: str = "file") -> MacTable:
+    """numer.v3.txt -> MacTable. Lines: [*] CODE SUBTYPES ("AB  01/02")."""
+    table = MacTable(source=source)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.upper().startswith("LAST UPDATED"):
+            table.updated = line.split(":", 1)[-1].strip()
+            continue
+        match = _MAC_LINE_RE.match(line.replace("\t", " "))
+        if match:
+            table.codes[match.group(1).upper()] = tuple(
+                s for s in match.group(2).split("/") if s)
+    return table
+
+
+def mac_table_from_upload(name: str, data: bytes, source: str = "uploaded") -> MacTable:
+    """An uploaded numer.v3.txt, or the zip NMDP distributes."""
+    if name.lower().endswith(".zip"):
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            member = next((m for m in archive.namelist() if m.lower().endswith(".txt")), None)
+            if member is None:
+                raise ValueError("no .txt file in the zip")
+            data = archive.read(member)
+    return parse_mac_table(data.decode("utf-8", errors="replace"), source)
+
+
+def download_mac_table(url: str = NMDP_MAC_URL, timeout: float = 15) -> MacTable:
+    """Fetch the current NMDP code table. Network: call it explicitly."""
+    from urllib.request import urlopen
+    with urlopen(url, timeout=timeout) as response:      # noqa: S310 — fixed https URL
+        data = response.read()
+    return mac_table_from_upload(url.rsplit("/", 1)[-1], data, "NMDP download")
+
+
+def is_mac(entry: str) -> bool:
+    """An NMDP code ("A*02:AB"). "XX" (the whole family) is read by hla-sero."""
+    match = MAC_RE.match(entry.strip())
+    return bool(match) and match.group(3).upper() != "XX"
+
+
+def expand_mac(entry: str, table: MacTable) -> list[str] | None:
+    """'A*02:AB' -> ['A*02:01', 'A*02:02']; None if the code is unknown.
+
+    A subtype with its own first field ('01:01/02:01') replaces the family
+    written before the code; a bare subtype ('01') keeps it.
+    """
+    match = MAC_RE.match(entry.strip())
+    if not match:
+        return None
+    gene, family, code = match.group(1).upper(), match.group(2), match.group(3).upper()
+    subtypes = table.codes.get(code)
+    if subtypes is None:
+        return None
+    return [f"{gene}*{s}" if ":" in s else f"{gene}*{family}:{s}" for s in subtypes]
+
+
+_mac_table: MacTable | None = None
+
+
+def use_mac_table(table: MacTable | None) -> None:
+    """Make NMDP codes readable everywhere (serology, trace, crossmatch)."""
+    global _mac_table
+    _mac_table = table if table and table.codes else None
+
+
+def mac_table() -> MacTable | None:
+    return _mac_table
+
+
+@dataclass
+class TypingGroups:
+    """One typing entry read at allele, G and P level."""
+    entry: str
+    kind: str                      # "NMDP code", "G group", "P group", "allele", ...
+    alleles: list[str] = field(default_factory=list)   # what the entry stands for
+    g_groups: list[str] = field(default_factory=list)
+    p_groups: list[str] = field(default_factory=list)
+    serology: list[str] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def ambiguous(self) -> bool:
+        """More than one protein (P group) or antigen is possible.
+
+        A 2-field allele spans several G groups by definition (they differ
+        outside the protein), which is resolution, not ambiguity.
+        """
+        return len(self.p_groups) > 1 or len(self.serology) > 1
+
+    @property
+    def g_code(self) -> str | None:
+        """The single G group the entry fits, if there is exactly one."""
+        return self.g_groups[0] if len(self.g_groups) == 1 else None
+
+    @property
+    def p_code(self) -> str | None:
+        return self.p_groups[0] if len(self.p_groups) == 1 else None
+
+
+def _group_index(db) -> dict[str, dict[tuple[str, str], str]]:
+    """(locus, full allele name) -> G group name / P group name."""
+    index = getattr(db, "_hla_vxm_group_index", None)
+    if index is None:
+        index = {"G": {}, "P": {}}
+        for kind, groups in (("G", db.g_groups), ("P", db.p_groups)):
+            for (locus, group), members in groups.items():
+                for member in members:
+                    index[kind][(locus, member)] = group
+        db._hla_vxm_group_index = index
+    return index
+
+
+def allele_groups(allele: str) -> tuple[list[str], list[str]] | None:
+    """G and P groups an allele (any resolution) falls in; None without IMGT data.
+
+    Every IMGT allele under the written name counts, so a 2-field allele may
+    span several G groups (the ambiguity typing at 2 fields leaves open). An
+    allele in no G group is its own G-level name (3 fields); a null allele
+    has no P group (it is not expressed).
+    """
+    db = getattr(_serology, "_db", None)
+    if db is None:
+        return None
+    name = normalize_allele(allele)
+    if "*" not in name:
+        return [], []
+    locus, body = name.split("*", 1)
+    index = _group_index(db)
+    suffix = body[-1] if body[-1] in "GP" else ""
+    if suffix:
+        group_members = (db.g_groups if suffix == "G" else db.p_groups).get((locus, body), [])
+        records = [db.alleles[(locus, m)] for m in group_members if (locus, m) in db.alleles]
+    else:
+        records = db.by_prefix.get((locus, body.rstrip("NLSQCA")), [])
+        if (locus, body) in db.alleles:
+            records = [db.alleles[(locus, body)]]
+    g_groups: dict[str, None] = {}
+    p_groups: dict[str, None] = {}
+    for record in records:
+        g = index["G"].get((locus, record.name))
+        g_groups[f"{locus}*{g}" if g else f"{locus}*{':'.join(record.fields[:3])}"] = None
+        p = index["P"].get((locus, record.name))
+        if p:
+            p_groups[f"{locus}*{p}"] = None
+        elif not record.name.endswith("N"):
+            p_groups[f"{locus}*{':'.join(record.fields[:2])}"] = None
+    return list(g_groups), list(p_groups)
+
+
+def typing_groups(entry: str) -> TypingGroups:
+    """Read one typing entry at allele, G and P level, with its serology.
+
+    NMDP codes are expanded with the active code table (use_mac_table).
+    G / P groups need the IPD-IMGT/HLA source; with the built-in table only
+    the alleles and serology are given.
+    """
+    text = entry.strip()
+    if serologic_entry(text):
+        return TypingGroups(text, "serology", serology=[serologic_entry(text)],
+                            note="serologic typing: no allele, G or P level")
+    name = normalize_allele(text)
+    if is_mac(name):
+        alleles = expand_mac(name, _mac_table) if _mac_table else None
+        if alleles is None:
+            return TypingGroups(text, "NMDP code", note=(
+                "unknown NMDP code — load a newer code table" if _mac_table
+                else "load the NMDP code table to expand this code"))
+        kind = f"NMDP code ({len(alleles)} alleles)"
+    else:
+        alleles = [name]
+        body = name.split("*", 1)[-1]
+        kind = ("G group" if body.endswith("G") else "P group" if body.endswith("P")
+                else "XX code" if body.endswith(":XX") else "allele")
+
+    found = TypingGroups(text, kind, alleles=alleles if is_mac(name) else [])
+    note = ""
+    for allele in alleles:
+        groups = allele_groups(allele)
+        if groups is None:
+            note = "G / P groups need the IPD-IMGT/HLA serology source"
+        else:
+            for target, values in ((found.g_groups, groups[0]), (found.p_groups, groups[1])):
+                target.extend(v for v in values if v not in target)
+        call = _serology.call(allele)
+        names = [call.antigen] if call.antigen else list(call.candidates)
+        found.serology.extend(n for n in names if n and n not in found.serology)
+    if not is_mac(name) and len(found.g_groups) > 1:
+        found.alleles = []                    # the G list itself is the ambiguity
+    found.note = note
+    return found
+
+
+def _mac_serology(name: str) -> SerologyCall:
+    """Serology of an NMDP code: one antigen if every allele agrees."""
+    alleles = expand_mac(name, _mac_table) if _mac_table else None
+    if alleles is None:
+        return SerologyCall(name, None, status="not-found",
+                            note="unknown NMDP code" if _mac_table
+                            else "NMDP code; no code table loaded")
+    calls = [_serology.call(a) for a in alleles]
+    antigens = list(dict.fromkeys(c.antigen for c in calls if c.antigen))
+    resolved = f"NMDP code ({len(alleles)} alleles)"
+    unread = [c.allele for c in calls if not c.antigen]
+    if len(antigens) == 1 and not unread:
+        broad = next((c.broad for c in calls if c.broad), None)
+        return SerologyCall(name, antigens[0], broad, resolved_as=resolved)
+    candidates = tuple(dict.fromkeys(
+        a for c in calls for a in ((c.antigen,) if c.antigen else c.candidates)))
+    note = ("the code's alleles differ in serology" if len(antigens) > 1 else
+            "no serology for " + ", ".join(unread) + " in this source")
+    return SerologyCall(name, None, status="ambiguous", candidates=candidates,
+                        note=note, resolved_as=resolved)
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +795,58 @@ def alleles_match(a: str, b: str) -> bool:
     return fa[:n] == fb[:n]
 
 
-def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
+# LIS shorthand for the allele-level genes: "DP23" means DPB1*23 (the bead is
+# DPB1*23:01), "DQA5" means DQA1*05. Read at 1 field, so it matches every
+# DPB1*23:xx — the safe side until the LIS reports the molecular name.
+_ALLELE_SHORTHAND_RE = re.compile(r"^(?:HLA-)?(DPB|DP|DQA|DPA)(\d{1,3})$", re.IGNORECASE)
+_SHORTHAND_GENES = {"DP": "DPB1", "DPB": "DPB1", "DQA": "DQA1", "DPA": "DPA1"}
+
+
+def allele_level_shorthand(specificity: str) -> str | None:
+    """'DP23' -> 'DPB1*23', 'DQA5' -> 'DQA1*05'; anything else -> None."""
+    m = _ALLELE_SHORTHAND_RE.match(specificity.strip())
+    if not m:
+        return None
+    return f"{_SHORTHAND_GENES[m.group(1).upper()]}*{int(m.group(2)):02d}"
+
+
+def two_field(allele: str) -> str:
+    """'B*52:01:01' -> 'B*52:01'; shorter names are returned as they are."""
+    gene, _, fields = normalize_allele(allele).partition("*")
+    return f"{gene}*{':'.join(fields.split(':')[:2])}" if fields else gene
+
+
+# DQ and DP antigens are alpha/beta HETERODIMERS. Labs differ:
+#   "separate"  each chain is its own target (the usual serologic reading).
+#               A heterodimer bead counts for both chains (may over-call).
+#   "complex"   a bead whose MOLECULAR name gives both chains is one antigen:
+#               the donor must carry both (cis or trans, so any alpha x beta).
+# Without a molecular name there is only the vendor's serology, so "complex"
+# falls back to the chain the serologic name describes.
+CHAIN_MODES = ("separate", "complex")
+_CHAIN_PAIRS = {"DQA1": "DQB1", "DPA1": "DPB1"}
+DIMER_JOIN = "+"
+
+
+def heterodimer(specificity: str) -> tuple[str, str] | None:
+    """'DQA1*05:01/DQB1*02:01' -> ('DQA1*05:01', 'DQB1*02:01'); else None."""
+    alleles = [normalize_allele(a) for a in ALLELE_RE.findall(specificity)]
+    by_gene = {a.partition("*")[0]: a for a in alleles}
+    if len(alleles) != 2:
+        return None
+    for alpha, beta in _CHAIN_PAIRS.items():
+        if alpha in by_gene and beta in by_gene:
+            return two_field(by_gene[alpha]), two_field(by_gene[beta])
+    return None
+
+
+def _first_field(allele: str) -> str:
+    gene, _, fields = allele.partition("*")
+    return f"{gene}*{fields.split(':')[0]}"
+
+
+def antibody_targets(specificity: str,
+                     chain_mode: str = "separate") -> tuple[list[str], list[str]]:
     """One antibody specificity -> (crossmatch targets, parts not understood).
 
     Serologic names and class I / DRB / DQB1 alleles become antigens (B*07:02
@@ -477,6 +854,16 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
     ("DQA1*05:01/DQB1*02:01") is split into BOTH chains: the bead alone cannot
     say which chain the antibody sees, so each one counts (may over-call).
     """
+    pair = heterodimer(specificity)
+    if pair and chain_mode == "complex":
+        return [DIMER_JOIN.join(pair)], []
+    if pair:
+        # Separately, at the vendor's level: beta by its serology (DQ2) or
+        # first field (DPB1*23), alpha by first field (DQA1*05).
+        alpha, beta = pair
+        beta_target = (_first_field(beta) if beta.startswith("DPB1")
+                       else to_serologic(beta) or beta)
+        return [_first_field(alpha), beta_target], []
     targets: list[str] = []
     unconverted: list[str] = []
     gene = ""
@@ -489,8 +876,14 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
             gene = normalize_allele(part).partition("*")[0]
         if gene in ALLELE_LEVEL_GENES and "*" in part:
             target = normalize_allele(part)
+        elif allele_level_shorthand(part):
+            target = allele_level_shorthand(part)
         else:
             target = to_serologic(part)
+            if target is None and ALLELE_RE.fullmatch(normalize_allele(part)):
+                # An allele with no serologic equivalent (C*17:02) is still a
+                # valid target: compare it allele to allele with the donor.
+                target = normalize_allele(part)
         if target is None:
             unconverted.append(part)
         elif target not in targets:
@@ -499,7 +892,8 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
 
 
 def unacceptable_antigens(recipient: Recipient,
-                          mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> dict[str, int]:
+                          mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                          chain_mode: str = "separate") -> dict[str, int]:
     """Specificities with antibody MFI at or above the cutoff -> {target: mfi}.
 
     Targets are serologic antigens, or alleles for DQA1/DPA1/DPB1. An allele
@@ -509,16 +903,62 @@ def unacceptable_antigens(recipient: Recipient,
     ua: dict[str, int] = {}
     for ab in recipient.antibodies:
         if ab.mfi >= mfi_cutoff:
-            targets, unconverted = antibody_targets(ab.specificity)
+            targets, unconverted = antibody_targets(ab.specificity, chain_mode)
             # keep the strongest MFI if a target appears more than once
             for target in targets + unconverted:
                 ua[target] = max(ua.get(target, 0), ab.mfi)
     return ua
 
 
+def donor_chain(chain: str, donor: Donor) -> tuple[list[str], bool]:
+    """Donor entries carrying one DQ/DP chain -> (matching entries, gene typed?).
+
+    Molecular entries match at the lower common resolution; a serology-only
+    entry ("DQ2") matches a beta chain with that serology, since it cannot
+    rule the allele out.
+    """
+    gene = chain.partition("*")[0]
+    antigen = allele_to_serology(chain).antigen
+    found, typed = [], False
+    for raw in donor.alleles:
+        entry = raw.strip()
+        if typing_gene(entry) != gene:
+            continue
+        typed = True
+        if "*" in entry:
+            if alleles_match(entry, chain):
+                found.append(normalize_allele(entry))
+        elif antigen and serologic_entry(entry) == antigen:
+            found.append(entry)
+    return found, typed
+
+
+def heterodimer_hits(donor: Donor, ua: dict[str, int]) -> list["CrossmatchHit"]:
+    """Hits for 'complex' targets: the donor must carry BOTH chains.
+
+    Any alpha pairs with any beta (cis or trans), so a chain from each
+    haplotype still forms the antigen. A chain the donor was not typed for
+    cannot be ruled out, so it counts, and the hit says so.
+    """
+    hits = []
+    for target, mfi in ua.items():
+        if DIMER_JOIN not in target:
+            continue
+        alpha, beta = target.split(DIMER_JOIN)
+        (a_found, a_typed), (b_found, b_typed) = donor_chain(alpha, donor), donor_chain(beta, donor)
+        a_ok, b_ok = a_found or not a_typed, b_found or not b_typed
+        if a_ok and b_ok:
+            parts = [" / ".join(a_found) or f"{alpha.partition('*')[0]} not typed",
+                     " / ".join(b_found) or f"{beta.partition('*')[0]} not typed"]
+            level = "heterodimer" if a_found and b_found else "heterodimer (chain not typed)"
+            hits.append(CrossmatchHit(" + ".join(parts), target, mfi, level))
+    return hits
+
+
 def virtual_crossmatch(donor: Donor,
                        recipient: Recipient,
-                       mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> CrossmatchResult:
+                       mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                       chain_mode: str = "separate") -> CrossmatchResult:
     """Predict the crossmatch by comparing donor antigens to recipient UA.
 
     A donor antigen is incompatible if:
@@ -545,7 +985,7 @@ def virtual_crossmatch(donor: Donor,
         if call.antigen is not None and call.antigen not in broad_of:
             donor_antigens.append(call.antigen)
             broad_of[call.antigen] = call.broad
-    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    ua = unacceptable_antigens(recipient, mfi_cutoff, chain_mode)
 
     hits: list[CrossmatchHit] = []
     for antigen in donor_antigens:
@@ -555,10 +995,26 @@ def virtual_crossmatch(donor: Donor,
         broad = broad_of[antigen]
         if broad and broad in ua:
             hits.append(CrossmatchHit(antigen, broad, ua[broad], "broad/split"))
-    for allele in allele_level:
-        for target, mfi in ua.items():
-            if "*" in target and alleles_match(allele, target):
+    # Allele targets (DQA1/DPA1/DPB1, bead names such as Cw17 = C*17:02, alleles
+    # with no serology) are compared with every MOLECULAR donor allele.
+    molecular = [normalize_allele(a) for a in donor.alleles if "*" in a]
+    serologic = [serologic_entry(a) for a in donor.alleles if serologic_entry(a)]
+    hits += heterodimer_hits(donor, ua)
+    for target, mfi in ua.items():
+        if "*" not in target or DIMER_JOIN in target:
+            continue
+        for allele in dict.fromkeys(molecular):
+            if alleles_match(allele, target):
                 hits.append(CrossmatchHit(allele, target, mfi, "allele"))
+        if serologic:
+            # A serology-only donor (UNet "Cw17") cannot rule an allele out.
+            antigen = allele_to_serology(target).antigen
+            for entry in serologic:
+                if antigen and entry == antigen:
+                    hits.append(CrossmatchHit(entry, target, mfi, "allele (serology)"))
+                elif not antigen and typing_gene(entry) == allele_gene(target):
+                    notes.append(f"{entry}: serology only, cannot be compared with "
+                                 f"the anti-{target} allele antibody")
 
     result = "POSITIVE" if hits else "NEGATIVE"
     return CrossmatchResult(
@@ -571,6 +1027,158 @@ def virtual_crossmatch(donor: Donor,
         serology_notes=notes,
         serology_source=serology_source(),
     )
+
+
+# ---------------------------------------------------------------------------
+# 3a. Typing -> serology -> antibody trace
+# ---------------------------------------------------------------------------
+#
+# Antibodies are reported in the VENDOR's serologic names: the bead panel is
+# defined in them, and there are far more typed alleles than beads. Deceased
+# donors are still reported in serology too. So every donor typing goes
+#   G code (or allele)  ->  serology  ->  antibody list
+# and an entry that leaves that path is listed with the reason and the
+# comparisons that are still possible, never dropped.
+
+@dataclass
+class ComparisonPath:
+    route: str                 # "candidate antigen", "read as allele", ...
+    via: str                   # what was looked up: "B*15:01", "DR14"
+    antigen: str | None        # serology it gives, or None
+    antibodies: list[str] = field(default_factory=list)   # "anti-DR14 (6100)"
+
+
+@dataclass
+class TypingTrace:
+    entry: str                 # as typed / reported
+    resolved_as: str           # "G group (161 alleles)", "serologic typing", ...
+    serology: str | None
+    broad: str | None
+    status: str
+    antibodies: list[str] = field(default_factory=list)   # matched on the main path
+    reason: str = ""           # why it left the main path ("" = it did not)
+    paths: list[ComparisonPath] = field(default_factory=list)
+
+    @property
+    def outside(self) -> bool:
+        return bool(self.reason)
+
+
+def _antibodies_for(antigen: str | None, ua: dict[str, int]) -> list[str]:
+    """Antibodies in the UA list that react with one serologic antigen."""
+    if not antigen:
+        return []
+    call = allele_to_serology(antigen)            # serologic name -> its broad
+    found = []
+    for name in dict.fromkeys(filter(None, (antigen, call.broad))):
+        if name in ua:
+            found.append(f"anti-{name} ({ua[name]})")
+    return found
+
+
+_VENDOR_PREFIX = {gene: name for name, gene in _SHORTHAND_GENES.items() if name != "DPB"}
+
+
+def vendor_name(target: str) -> str:
+    """'DPB1*23' -> 'DP23', 'DQA1*05' -> 'DQA5'; other names unchanged."""
+    gene, _, fields = target.partition("*")
+    if gene in _VENDOR_PREFIX and fields.isdigit():
+        return f"{_VENDOR_PREFIX[gene]}{int(fields)}"
+    return target
+
+
+def _allele_antibodies(allele: str, ua: dict[str, int]) -> list[str]:
+    return [f"anti-{vendor_name(t)} ({m})" for t, m in ua.items()
+            if "*" in t and DIMER_JOIN not in t and alleles_match(allele, t)]
+
+
+def _path(route: str, via: str, ua: dict[str, int]) -> ComparisonPath:
+    call = allele_to_serology(via)
+    return ComparisonPath(route, via, call.antigen, _antibodies_for(call.antigen, ua))
+
+
+_REASONS = {
+    "ambiguous": "the alleles in this name map to different antigens",
+    "not-found": "name not found in the serology source",
+    "no-equivalent": "WMDA lists no serologic equivalent",
+    "unsupported": "code type not supported (e.g. NMDP MAC)",
+    "unparseable": "not a recognisable HLA name",
+    "unmapped": "no serologic equivalent",
+}
+
+
+def trace_typing(donor: Donor, recipient: Recipient,
+                 mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                 chain_mode: str = "separate") -> list[TypingTrace]:
+    """One row per donor typing entry: how it reached the antibody list.
+
+    Entries that leave the G code -> serology path get a reason and the
+    comparison paths still open (candidate antigens, the allele without its
+    G, the 2-field allele, the allele family), each checked against the
+    antibody list. A path is a lead for the reviewer, not a call: the
+    crossmatch itself keeps such an entry indeterminate.
+    """
+    ua = unacceptable_antigens(recipient, mfi_cutoff, chain_mode)
+    dimers = heterodimer_hits(donor, ua)
+    rows: list[TypingTrace] = []
+    for raw in donor.alleles:
+        entry = raw.strip()
+        if not entry:
+            continue
+        sero = serologic_entry(entry)
+        if sero:
+            call = allele_to_serology(entry)
+            rows.append(TypingTrace(entry, "serologic typing", call.antigen,
+                                    call.broad, "serologic",
+                                    _antibodies_for(call.antigen, ua)))
+            continue
+
+        allele = normalize_allele(entry)
+        gene = allele.partition("*")[0]
+        if gene in ALLELE_LEVEL_GENES:
+            # No classical serology. The vendor names these beads by the
+            # first field ("DP23" = DPB1*23), so that is the comparison.
+            family = vendor_name(f"{gene}*{_allele_fields(allele)[0]}")
+            rows.append(TypingTrace(
+                entry, "vendor name (first field)", family, None,
+                "allele-level", _allele_antibodies(allele, ua)))
+            continue
+
+        call = allele_to_serology(allele)
+        row = TypingTrace(entry, call.resolved_as or ("G group" if allele.endswith("G")
+                                                       else "allele"),
+                          call.antigen, call.broad, call.status,
+                          _antibodies_for(call.antigen, ua))
+        if call.status == "assumed":
+            row.reason = "serology only ASSUMED by WMDA (no serologically tested allele)"
+        elif call.status == "null":
+            row.reason = "null allele, not expressed: nothing to compare"
+        elif call.antigen is None:
+            row.reason = _REASONS.get(call.status, call.status)
+            if call.note and call.status != "not-found":
+                row.reason += f" — {call.note}"
+            for cand in call.candidates:
+                row.paths.append(ComparisonPath(
+                    "candidate antigen", cand, cand, _antibodies_for(cand, ua)))
+            tried = {allele}
+            fields = _allele_fields(allele)
+            for route, via in (("read as allele, without G", allele[:-1]
+                                if allele.endswith("G") else ""),
+                               ("2-field allele", two_field(allele.rstrip("G"))),
+                               ("allele family (first field)", f"{gene}*{fields[0]}")):
+                if via and via not in tried:
+                    tried.add(via)
+                    row.paths.append(_path(route, via, ua))
+        rows.append(row)
+    # A heterodimer antibody belongs to each donor chain that formed it.
+    for row in rows:
+        name = normalize_allele(row.entry) if "*" in row.entry else row.entry
+        for hit in dimers:
+            if name in re.split(r" \+ | / ", hit.donor_antigen):
+                label = f"anti-{hit.matched_specificity.replace(DIMER_JOIN, '/')} ({hit.mfi})"
+                if label not in row.antibodies:
+                    row.antibodies.append(label)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -602,18 +1210,27 @@ def eplet_risk(locus: str, n_mismatches: int) -> str:
     return "intermediate"
 
 
-def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
+def eplet_mismatch(donor: Donor, recipient: Recipient,
+                   table: dict[str, frozenset[str]] | None = None) -> EpletMismatchResult:
     """Per-locus antigen vs eplet mismatch, HLAMatchmaker style.
+
+    table: allele -> eplets, e.g. the lab's Eplet Registry table
+    (parse_eplet_table). Default: the illustrative EPLETS demo table.
 
     Unmapped alleles never silently pass: if the recipient has an unmapped
     allele of a class, that class's "self" eplet set is incomplete (we might
     overcount); if the donor has one at a locus, we might undercount. Either
     way the affected loci are reported as "indeterminate".
     """
+    source = EPLETS if table is None else table
+
+    def lookup(allele: str) -> frozenset[str] | None:
+        return eplets_of(allele, source)
+
     donor_alleles = [normalize_allele(a) for a in donor.alleles]
     recip_alleles = [normalize_allele(a) for a in recipient.alleles]
     unmapped = [a for a in dict.fromkeys(donor_alleles + recip_alleles)
-                if a not in EPLETS]
+                if lookup(a) is None]
 
     # Recipient "self" eplets, pooled per HLA class.
     self_eplets: dict[str, set[str]] = {"I": set(), "II": set()}
@@ -623,8 +1240,8 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
         locus = allele_locus(a)
         if locus is None:
             continue
-        if a in EPLETS:
-            self_eplets[_hla_class(locus)] |= EPLETS[a]
+        if lookup(a) is not None:
+            self_eplets[_hla_class(locus)] |= lookup(a)
         else:
             recip_unmapped_class.add(_hla_class(locus))
         antigen = allele_to_serology(a).antigen
@@ -649,15 +1266,214 @@ def eplet_mismatch(donor: Donor, recipient: Recipient) -> EpletMismatchResult:
 
         donor_eplets: set[str] = set()
         for a in alleles:
-            donor_eplets |= EPLETS.get(a, frozenset())
+            donor_eplets |= lookup(a) or frozenset()
         mismatched = sorted(donor_eplets - self_eplets[cls])
 
         incomplete = (cls in recip_unmapped_class
-                      or any(a not in EPLETS for a in alleles))
+                      or any(lookup(a) is None for a in alleles))
         risk = "indeterminate" if incomplete else eplet_risk(locus, len(mismatched))
         loci.append(LocusEpletResult(locus, antigen_mm, mismatched, risk))
 
     return EpletMismatchResult(donor.record_id, recipient.record_id, loci, unmapped)
+
+
+# ---------------------------------------------------------------------------
+# 3b2. Antibody epitope (eplet) analysis of a single-antigen-bead panel
+# ---------------------------------------------------------------------------
+#
+# Which eplets could the recipient's antibodies be aimed at? The
+# HLAMatchmaker antibody-analysis idea, on the whole bead panel:
+#
+#   candidate   an eplet on at least one POSITIVE bead and on none of the
+#               recipient's own alleles (an antibody is not made to self).
+#   consistent  every bead carrying it is positive. An eplet that also sits
+#               on negative beads cannot alone explain the reactivity.
+#   explained   the fewest consistent eplets that cover the positive beads
+#               (greedy set cover); positives left over are listed, never
+#               hidden: they may be allele-specific, or need a second eplet.
+#
+# It needs the FULL panel (negatives rule eplets out), each bead's exact
+# allele (molecular name; serology alone does not fix the eplets), and a real
+# eplet table (HLA Eplet Registry), supplied by the lab. Class I and class II
+# are analysed apart: their eplets are separate repertoires. The result is an
+# interpretation aid for review, not a call.
+
+EPLET_TOKEN_RE = re.compile(r"^[a-z]{0,4}\d{1,3}[A-Za-z]+\d*$")
+
+
+@dataclass
+class BeadReading:
+    label: str                 # as reported: "B52 (B*52:01)"
+    alleles: tuple[str, ...]   # bead allele(s); two chains for a DQ/DP bead
+    mfi: int
+    hla_class: str = ""        # "I" / "II"
+    eplets: frozenset[str] | None = None   # None: no eplet data
+
+
+@dataclass
+class EpletCandidate:
+    eplet: str
+    hla_class: str
+    positive_beads: list[str]
+    negative_beads: list[str]
+    min_mfi: int               # weakest positive bead carrying it
+    explains: bool = False     # chosen to explain the panel
+
+    @property
+    def consistent(self) -> bool:
+        return not self.negative_beads
+
+
+@dataclass
+class EpletAnalysis:
+    cutoff: int
+    candidates: list[EpletCandidate] = field(default_factory=list)
+    unexplained: list[str] = field(default_factory=list)    # positive beads
+    no_molecular: list[str] = field(default_factory=list)   # beads skipped
+    no_data: list[str] = field(default_factory=list)        # bead alleles without eplets
+    self_missing: list[str] = field(default_factory=list)   # recipient alleles w/o eplets
+    donor_hits: list[tuple[str, str, list[str]]] = field(default_factory=list)
+    donor_no_data: list[str] = field(default_factory=list)
+
+    @property
+    def explaining(self) -> list[EpletCandidate]:
+        return [c for c in self.candidates if c.explains]
+
+
+def _gene_class(allele: str) -> str:
+    return "I" if normalize_allele(allele).partition("*")[0] in ("A", "B", "C") else "II"
+
+
+def eplets_of(allele: str, table: dict[str, frozenset[str]]) -> frozenset[str] | None:
+    """An allele's eplets: exact name, then 2-field (G code read by its allele)."""
+    name = normalize_allele(allele)
+    for key in (name, two_field(name.rstrip("G")), two_field(name)):
+        if key in table:
+            return table[key]
+    return None
+
+
+def parse_eplet_table(rows: list[list[str]]) -> tuple[dict[str, frozenset[str]], list[str]]:
+    """Lab eplet table -> ({allele: eplets}, rows not understood).
+
+    Two layouts: one row per allele with its eplets in the next cell(s)
+    ("A*02:01 | 62GE 107W ..."), or one row per pair ("A*02:01 | 62GE").
+    A header row, if any, is skipped. Alleles are keyed at 2 fields.
+    """
+    table: dict[str, set[str]] = {}
+    bad: list[str] = []
+    for row in rows:
+        cells = [_cell(c) for c in row if _cell(c)]
+        if not cells:
+            continue
+        allele = normalize_allele(cells[0])
+        tokens = [t for c in cells[1:] for t in re.split(r"[\s,;]+", c) if t]
+        if not ALLELE_RE.fullmatch(allele):
+            if len(table) or not any(h in cells[0].lower() for h in ("allele", "hla")):
+                bad.append(" | ".join(cells))
+            continue
+        eplets = [t for t in tokens if EPLET_TOKEN_RE.match(t)]
+        if not eplets:
+            bad.append(" | ".join(cells))
+            continue
+        table.setdefault(two_field(allele), set()).update(eplets)
+    return {a: frozenset(e) for a, e in table.items()}, bad
+
+
+def beads_from_import(imported: "AntibodyImport") -> tuple[list[BeadReading], list[str]]:
+    """Every imported bead (positive or not) with its allele(s).
+
+    A bead without an allele name (vendor serology only) cannot be given
+    eplets; it is returned in the second list, not dropped.
+    """
+    beads: list[BeadReading] = []
+    skipped: list[str] = []
+    for item in imported.antibodies:
+        source = item.molecular or (item.specificity if "*" in item.specificity else "")
+        pair = heterodimer(source)
+        alleles = pair or tuple(normalize_allele(a) for a in ALLELE_RE.findall(source))
+        if not alleles:
+            skipped.append(item.label)
+            continue
+        beads.append(BeadReading(item.label, tuple(alleles), item.mfi))
+    return beads, skipped
+
+
+def eplet_antibody_analysis(beads: list[BeadReading],
+                            table: dict[str, frozenset[str]],
+                            recipient_alleles: list[str],
+                            mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                            donor_alleles: list[str] | None = None) -> EpletAnalysis:
+    """Candidate antibody eplets from a full SAB panel (see section notes)."""
+    result = EpletAnalysis(mfi_cutoff)
+
+    self_eplets: set[str] = set()
+    for allele in recipient_alleles:
+        if "*" not in allele:
+            continue
+        eplets = eplets_of(allele, table)
+        if eplets is None:
+            result.self_missing.append(normalize_allele(allele))
+        else:
+            self_eplets |= eplets
+
+    usable: list[BeadReading] = []
+    for bead in beads:
+        sets = [eplets_of(a, table) for a in bead.alleles]
+        if any(e is None for e in sets):
+            result.no_data.append(bead.label)
+            continue
+        bead.eplets = frozenset().union(*sets)
+        bead.hla_class = _gene_class(bead.alleles[0])
+        usable.append(bead)
+
+    for hla_class in ("I", "II"):
+        panel = [b for b in usable if b.hla_class == hla_class]
+        positive = [b for b in panel if b.mfi >= mfi_cutoff]
+        negative = [b for b in panel if b.mfi < mfi_cutoff]
+        found: dict[str, EpletCandidate] = {}
+        for bead in positive:
+            for eplet in bead.eplets - self_eplets:
+                cand = found.setdefault(eplet, EpletCandidate(
+                    eplet, hla_class, [], [], bead.mfi))
+                cand.positive_beads.append(bead.label)
+                cand.min_mfi = min(cand.min_mfi, bead.mfi)
+        for cand in found.values():
+            cand.negative_beads = [b.label for b in negative if cand.eplet in b.eplets]
+
+        # Fewest consistent eplets covering the positives (greedy set cover).
+        uncovered = {b.label for b in positive}
+        pool = [c for c in found.values() if c.consistent]
+        while uncovered:
+            best = max(pool, default=None, key=lambda c: (
+                len(uncovered & set(c.positive_beads)), len(c.positive_beads), c.min_mfi))
+            if best is None or not uncovered & set(best.positive_beads):
+                break
+            best.explains = True
+            uncovered -= set(best.positive_beads)
+            pool.remove(best)
+        result.unexplained += [b.label for b in positive if b.label in uncovered]
+        result.candidates += sorted(found.values(), key=lambda c: (
+            not c.explains, not c.consistent, -len(c.positive_beads), c.eplet))
+
+    # Donor: which antibody eplets does the donor carry?
+    if donor_alleles:
+        targets = {(c.hla_class, c.eplet): c for c in result.candidates if c.consistent}
+        for allele in donor_alleles:
+            if "*" not in allele:
+                result.donor_no_data.append(allele)       # serology: no eplets
+                continue
+            eplets = eplets_of(allele, table)
+            if eplets is None:
+                result.donor_no_data.append(normalize_allele(allele))
+                continue
+            klass = _gene_class(allele)
+            for eplet in sorted(eplets):
+                cand = targets.get((klass, eplet))
+                if cand:
+                    result.donor_hits.append(
+                        (normalize_allele(allele), eplet, cand.positive_beads))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1035,7 +1851,7 @@ def load_antibodies_from_csv(text: str) -> list[AntibodyResult]:
 # patient name / MRN / DOB, and this module has no reason to touch them.
 
 SPECIFICITY_HEADERS = (
-    "specificity", "specificities", "antigen", "antigens", "bead",
+    "specificity", "specificities", "antigen", "antigens", "antibody", "bead",
     "bead specificity", "allele", "hla", "target", "reactivity",
 )
 MFI_HEADERS = (
@@ -1044,12 +1860,46 @@ MFI_HEADERS = (
 )
 
 _ALLELE_PAT = r"(?:A|B|C|DRB[1345]|DQA1|DQB1|DPA1|DPB1)\*\d{2,4}(?::\d{2,3})+[A-Z]?"
+# A column that gives the molecular name beside the serologic one.
+MOLECULAR_HEADERS = ("molecular", "molecular name", "allele name")
 _ANTIGEN_PAT = r"(?:Cw|DRB[345]|DR|DQA|DQ|DPB|DPA|DP|A|B|C)\d{1,3}"
 ALLELE_RE = re.compile(_ALLELE_PAT, re.IGNORECASE)
 # A cell that is *entirely* one specificity (optionally "HLA-" prefixed).
 _ONE_SPEC = rf"(?:HLA-)?(?:{_ALLELE_PAT}|{_ANTIGEN_PAT})"
 # One specificity, or a DQ/DP heterodimer bead: "DQA1*05:01/DQB1*02:01".
-SPEC_CELL_RE = re.compile(rf"^{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?$", re.IGNORECASE)
+_SPEC_OR_DIMER = rf"{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?"
+# Serology with its molecular name, either way round: "B52 (B*52:01)" or
+# "B*52:01 (B52)".
+_SERO = rf"(?:HLA-)?({_ANTIGEN_PAT})"
+_MOL = rf"(?:HLA-)?({_ALLELE_PAT})"
+_SERO_FIRST_RE = re.compile(rf"^{_SERO}\s*[(\[]?\s*{_MOL}\s*[)\]]?$", re.IGNORECASE)
+# Serology with a DQ/DP bead's two chains: "DQ2 (DQA1*05:01/DQB1*02:01)".
+_DIMER = rf"(?:HLA-)?{_ALLELE_PAT}\s*[/,+]\s*(?:HLA-)?{_ALLELE_PAT}"
+_SERO_DIMER_RE = re.compile(rf"^{_SERO}\s*[(\[]?\s*({_DIMER})\s*[)\]]?$", re.IGNORECASE)
+_MOL_FIRST_RE = re.compile(rf"^{_MOL}\s*[(\[]?\s*{_SERO}\s*[)\]]?$", re.IGNORECASE)
+SPEC_CELL_RE = re.compile(
+    rf"^(?:{_SPEC_OR_DIMER}"
+    rf"|(?:HLA-)?{_ANTIGEN_PAT}\s*[(\[]?\s*(?:HLA-)?{_ALLELE_PAT}\s*[)\]]?"
+    rf"|(?:HLA-)?{_ALLELE_PAT}\s*[(\[]?\s*(?:HLA-)?{_ANTIGEN_PAT}\s*[)\]]?"
+    rf"|(?:HLA-)?{_ANTIGEN_PAT}\s*[(\[]?\s*{_DIMER}\s*[)\]]?)$",
+    re.IGNORECASE)
+
+
+def split_serology_allele(cell: str) -> tuple[str, str] | None:
+    """'B52 (B*52:01:01)' or 'B*52:01 (B52)' -> ('B52', 'B*52:01'); else None."""
+    text = cell.strip()
+    m = _SERO_DIMER_RE.match(text)
+    if m and heterodimer(m.group(2)):
+        return normalize_specificity(m.group(1)), "/".join(heterodimer(m.group(2)))
+    m = _SERO_FIRST_RE.match(text)
+    if m:
+        return normalize_specificity(m.group(1)), two_field(m.group(2))
+    m = _MOL_FIRST_RE.match(text)
+    if m:
+        return normalize_specificity(m.group(2)), two_field(m.group(1))
+    return None
+
+
 # A 96-well plate position. Collides with serologic names (A1, B12), so a
 # column made only of these is a well column, not a specificity column.
 WELL_RE = re.compile(r"[A-H](?:[1-9]|1[0-2])", re.IGNORECASE)
@@ -1060,6 +1910,14 @@ class ImportedAntibody:
     specificity: str
     mfi: int
     source_row: int           # 1-based row number in the uploaded file
+    molecular: str = ""       # 2-field allele when the report gives one
+
+    @property
+    def label(self) -> str:
+        """'B52 (B*52:01)' when the molecular name is known, else 'B52'."""
+        if self.molecular and self.molecular != self.specificity:
+            return f"{self.specificity} ({self.molecular})"
+        return self.specificity
 
 
 @dataclass
@@ -1173,6 +2031,74 @@ def _header_index(cells: list[str], synonyms: tuple[str, ...]) -> int | None:
     return None
 
 
+def _matches(cell: str, synonyms: tuple[str, ...]) -> bool:
+    return any(synonym in cell for synonym in synonyms)
+
+
+def _header_pairs(cells: list[str]) -> list[tuple[int, int, int | None]]:
+    """(specificity, MFI, molecular-or-None) column groups in a header row.
+
+    One group for a plain export. An LIS report can print Class I and Class II
+    side by side ("Antibody Class I | MFI Class I | Antibody Class II | MFI
+    Class II"); reading only the first pair would drop every class II antibody
+    without a trace, so each MFI column gets the specificity column before it.
+    Several groups are used only when EVERY MFI column has one — a "Raw MFI |
+    Normalized MFI" export is still one specificity and one MFI.
+    """
+    mfi_cols = [i for i, c in enumerate(cells)
+                if c and _matches(c, MFI_HEADERS) and not _matches(c, SPECIFICITY_HEADERS)]
+    groups: list[tuple[int, int, int | None]] = []
+    start = 0
+    for mfi_col in mfi_cols:
+        segment = [c if not _matches(c, MOLECULAR_HEADERS) else ""
+                   for c in cells[start:mfi_col]]
+        spec = _header_index(segment, SPECIFICITY_HEADERS)
+        if spec is None:
+            groups = []
+            break
+        molecular = next((start + i for i, c in enumerate(cells[start:mfi_col])
+                          if c and _matches(c, MOLECULAR_HEADERS)), None)
+        groups.append((start + spec, mfi_col, molecular))
+        start = mfi_col + 1
+    if len(groups) >= 2:
+        return groups
+    spec_col = _header_index(cells, SPECIFICITY_HEADERS)
+    mfi_col = _header_index(cells, MFI_HEADERS)
+    if spec_col is None or mfi_col is None or spec_col == mfi_col:
+        return []
+    molecular = next((i for i, c in enumerate(cells)
+                      if c and i not in (spec_col, mfi_col)
+                      and _matches(c, MOLECULAR_HEADERS)), None)
+    return [(spec_col, mfi_col, molecular)]
+
+
+def align_rows_to_header(rows: list[list[tuple[float, str]]]) -> list[list[str]]:
+    """Positioned PDF cells -> rows whose cells sit under the right header.
+
+    A text-only PDF has no empty cells, and two tables printed side by side
+    may not share a baseline, so a row's 1st cell can belong to column 3.
+    Under a recognised header row each cell goes to the header column whose
+    centre is nearest; rows before any header are returned as they are.
+    """
+    out: list[list[str]] = []
+    header_x: list[float] | None = None
+    for row in rows:
+        cells = [text for _, text in row]
+        if _header_pairs([c.strip().lower() for c in cells]):
+            header_x = [x for x, _ in row]
+            out.append(cells)
+            continue
+        if header_x is None:
+            out.append(cells)
+            continue
+        aligned = [""] * len(header_x)
+        for x, text in row:
+            col = min(range(len(header_x)), key=lambda i: abs(header_x[i] - x))
+            aligned[col] = f"{aligned[col]} {text}".strip()
+        out.append(aligned)
+    return out
+
+
 def parse_antibody_table(rows: list[list[str]],
                          mfi_cutoff: int | None = None) -> AntibodyImport:
     """Pull (specificity, MFI) pairs out of a Luminex/LIS table.
@@ -1183,11 +2109,20 @@ def parse_antibody_table(rows: list[list[str]],
     """
     report = AntibodyImport()
 
-    def consider(spec_text: str, mfi_text: str, line: int, raw: str) -> None:
+    def consider(spec_text: str, mfi_text: str, line: int, raw: str,
+                 molecular_text: str = "") -> None:
         spec = re.sub(r"^HLA-", "", spec_text.strip(), flags=re.IGNORECASE)
         mfi = parse_mfi(mfi_text)
         if not spec:
             return
+        molecular = ""
+        both = split_serology_allele(spec)
+        if both:
+            spec, molecular = both
+        elif heterodimer(molecular_text):
+            molecular = "/".join(heterodimer(molecular_text))
+        elif ALLELE_RE.fullmatch(molecular_text.strip()):
+            molecular = two_field(molecular_text)
         if mfi is None:
             report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
@@ -1195,44 +2130,50 @@ def parse_antibody_table(rows: list[list[str]],
             report.skipped.append(SkippedRow(line, raw, f"Below cutoff (MFI {mfi})"))
             return
         report.antibodies.append(
-            ImportedAntibody(normalize_specificity(spec), mfi, line))
+            ImportedAntibody(normalize_specificity(spec), mfi, line, molecular))
 
     # --- pass 1: header row ------------------------------------------------
-    for index, row in enumerate(rows[:40]):
+    # An LIS report puts the table under a page of preamble, so look further
+    # down than a plain export would need.
+    for index, row in enumerate(rows[:200]):
         cells = [_cell(c).lower() for c in row]
         if not any(cells):
             continue
-        spec_col = _header_index(cells, SPECIFICITY_HEADERS)
-        mfi_col = _header_index(cells, MFI_HEADERS)
-        if spec_col is None or mfi_col is None or spec_col == mfi_col:
+        groups = _header_pairs(cells)
+        if not groups:
             continue
 
         data = rows[index + 1:]
         # A header can still be read wrong (a "Bead" column of numbers looks
-        # like a column of anything). Confirm the column actually holds
-        # specificities before trusting it; otherwise fall through to the scan.
-        sample = [_cell(r[spec_col]) for r in data[:12] if spec_col < len(r)]
+        # like a column of anything). Confirm the columns actually hold
+        # specificities before trusting them; otherwise fall through to the scan.
+        sample = [_cell(r[g[0]]) for r in data[:12] for g in groups if g[0] < len(r)]
         sample = [c for c in sample if c]
         if sample and not any(SPEC_CELL_RE.match(c) for c in sample):
-            break
+            continue                          # a prose line, not the header
 
         report.method = "header"
-        report.columns = (_cell(row[spec_col]), _cell(row[mfi_col]))
+        report.columns = (" + ".join(_cell(row[g[0]]) for g in groups),
+                          " + ".join(_cell(row[g[1]]) for g in groups))
+
+        def at(cells: list[str], col: int | None) -> str:
+            return cells[col] if col is not None and col < len(cells) else ""
+
         for offset, data_row in enumerate(data, start=index + 2):
             cells = [_cell(c) for c in data_row]
             if not any(cells):
                 continue
             raw = " | ".join(c for c in cells if c)
-            spec = cells[spec_col] if spec_col < len(cells) else ""
-            mfi = cells[mfi_col] if mfi_col < len(cells) else ""
-            if not spec or not SPEC_CELL_RE.match(spec):
-                # Prose around the table (titles, "Reviewed by: ...") is not a
-                # failed row; only flag it when it carries a number we ignored.
-                if parse_mfi(mfi) is not None:
-                    report.skipped.append(
-                        SkippedRow(offset, raw, f"Not a specificity: {spec!r}"))
-                continue
-            consider(spec, mfi, offset, raw)
+            for spec_col, mfi_col, mol_col in groups:
+                spec, mfi = at(cells, spec_col), at(cells, mfi_col)
+                if not spec or not SPEC_CELL_RE.match(spec):
+                    # Prose around the table (titles, "Reviewed by: ...") is not
+                    # a failed row; only flag it when it carries a number we ignored.
+                    if parse_mfi(mfi) is not None:
+                        report.skipped.append(
+                            SkippedRow(offset, raw, f"Not a specificity: {spec!r}"))
+                    continue
+                consider(spec, mfi, offset, raw, at(cells, mol_col))
         return report
 
     # --- pass 2: scan, deciding the columns once for the whole file --------
@@ -1312,7 +2253,15 @@ def antibodies_for_crossmatch(
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        targets, failed = antibody_targets(item.specificity)
+        # The vendor's serologic name: the bead panel is defined in it, and
+        # many more typed alleles exist than beads. A single-allele molecular
+        # name is shown, never compared. The exception is a DQ/DP bead whose
+        # molecular name gives BOTH chains: it is kept, and the lab's chain
+        # mode (separate / complex) decides how it is read.
+        if heterodimer(item.molecular):
+            targets, failed = [item.molecular], []
+        else:
+            targets, failed = antibody_targets(item.specificity)
         if failed and item.specificity not in unconverted:
             unconverted.append(item.specificity)
         for target in targets:
@@ -2004,6 +2953,531 @@ def format_eplet_report(res: EpletMismatchResult) -> str:
     out.append(" Eplet tables and cut-offs are ILLUSTRATIVE, not the Eplet Registry.")
     out.append(line)
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 4c. Exportable report (PDF / XML)
+# ---------------------------------------------------------------------------
+# One structured report, two writers. The report carries the analysis only:
+# settings, typings, antibodies, results, interpretation and the reviewer's
+# comment. It never carries a patient identifier (the engine never sees one),
+# so an exported file is as de-identified as the inputs it was built from.
+
+REPORT_DISCLAIMER = (
+    "Virtual crossmatch prediction for review by qualified laboratory staff. "
+    "It does not replace a physical crossmatch where policy requires one, and "
+    "it is not a clinical decision. Patient identifiers are not included.")
+
+
+def crossmatch_verdict(result: CrossmatchResult) -> str:
+    """POSITIVE, INDETERMINATE or NEGATIVE.
+
+    Any DSA makes it POSITIVE. With no DSA, an unmapped donor allele means
+    part of the donor type was never compared, so the honest call is
+    INDETERMINATE, never a green NEGATIVE.
+    """
+    if result.result == "POSITIVE":
+        return "POSITIVE"
+    return "INDETERMINATE" if result.unmapped_alleles else "NEGATIVE"
+
+
+VERDICT_TEXT = {
+    "POSITIVE": "Predicted incompatible: donor-specific antibody above the cutoff",
+    "INDETERMINATE": "Part of the donor typing could not be converted to "
+                     "serologic antigens, so compatibility cannot be predicted",
+    "NEGATIVE": "Predicted compatible: no donor-specific antibody above the cutoff",
+}
+
+
+@dataclass
+class ReportSection:
+    key: str                       # XML element id, e.g. "dsa"
+    title: str
+    columns: list[str] = field(default_factory=list)
+    rows: list[list[str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class VxmReport:
+    generated: str                 # ISO 8601, local time
+    verdict: str
+    verdict_text: str
+    settings: list[tuple[str, str]]
+    sections: list[ReportSection]
+    interpretation: list[str]
+    comments: str = ""
+    disclaimer: str = REPORT_DISCLAIMER
+
+
+def build_report(*,
+                 result: CrossmatchResult,
+                 settings: list[tuple[str, str]],
+                 donor_typing: list[str],
+                 recipient_typing: list[str],
+                 antibodies: list[AntibodyResult],
+                 mfi_cutoff: int,
+                 score: MatchScore | None = None,
+                 transplant: str = "solid_organ",
+                 haplotypes: HaplotypeAssessment | None = None,
+                 trace: list[TypingTrace] | None = None,
+                 eplets: EpletMismatchResult | None = None,
+                 antibody_eplets: EpletAnalysis | None = None,
+                 interpretation: list[str] | None = None,
+                 comments: str = "",
+                 generated: str | None = None) -> VxmReport:
+    """Collect one analysis into a VxmReport for report_to_xml / report_to_pdf."""
+    from datetime import datetime
+    verdict = crossmatch_verdict(result)
+    sections: list[ReportSection] = []
+
+    def typing_rows(entries: list[str]) -> list[list[str]]:
+        rows = []
+        for entry in entries:
+            call = allele_to_serology(entry)
+            rows.append([entry, call.antigen or "-", call.broad or "", call.status])
+        return rows
+
+    sections.append(ReportSection(
+        "donor_typing", "Donor HLA typing",
+        ["Typing", "Serology", "Broad", "Status"], typing_rows(donor_typing)))
+    if recipient_typing:
+        sections.append(ReportSection(
+            "recipient_typing", "Recipient HLA typing",
+            ["Typing", "Serology", "Broad", "Status"], typing_rows(recipient_typing)))
+
+    sections.append(ReportSection(
+        "antibodies", f"Recipient antibodies (unacceptable at MFI >= {mfi_cutoff})",
+        ["Specificity", "MFI", "Unacceptable"],
+        [[vendor_name(a.specificity), str(a.mfi), "yes" if a.mfi >= mfi_cutoff else ""]
+         for a in sorted(antibodies, key=lambda a: -a.mfi)]))
+
+    dsa = ReportSection(
+        "dsa", "Donor-specific antibodies",
+        ["Donor antigen", "Antibody", "MFI", "Match"],
+        [[h.donor_antigen, "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
+          str(h.mfi), h.match_level] for h in result.hits])
+    if not result.hits:
+        dsa.notes.append("No donor-specific antibody above the cutoff.")
+    if result.unmapped_alleles:
+        dsa.notes.append("Unmapped donor typing (indeterminate): "
+                         + ", ".join(result.unmapped_alleles))
+    dsa.notes.extend(result.serology_notes)
+    dsa.notes.append(f"Serology source: {result.serology_source}")
+    sections.append(dsa)
+
+    if trace:
+        outside = [t for t in trace if t.outside]
+        section = ReportSection(
+            "typing_trace", "Typing outside the G code -> serology path",
+            ["Typing", "Reason", "Comparison path", "Looked up", "Antibodies"])
+        for t in outside:
+            for p in t.paths or [None]:
+                section.rows.append([
+                    t.entry, t.reason,
+                    p.route if p else "-", p.via if p else "",
+                    ", ".join(p.antibodies) if p and p.antibodies else "none"])
+        if not outside:
+            section.notes.append("Every donor typing followed the G code -> "
+                                 "serology -> antibody path.")
+        elif any(p.antibodies for t in outside for p in t.paths):
+            section.notes.append("A path that reaches an antibody is a lead for "
+                                 "review, not a call: the entry stays indeterminate.")
+        sections.append(section)
+
+    if score is not None and score.scored:
+        if transplant == "hsct":
+            title = (f"Allele match grade {score.label} (GvH {score.gvh_mismatches}, "
+                     f"HvG {score.hvg_mismatches})")
+        else:
+            title = (f"Antigen mismatches {score.hvg_mismatches}/"
+                     f"{2 * len(score.scored)} (donor antigens the recipient lacks)")
+        section = ReportSection(
+            "match", title,
+            ["Locus", "Recipient", "Donor", "Shared", "HvG", "GvH", "Direction"],
+            [[c.gene, " / ".join(c.recipient) or "-", " / ".join(c.donor) or "-",
+              " / ".join(c.shared) or "-", ", ".join(c.hvg) or "-",
+              ", ".join(c.gvh) or "-", c.direction] for c in score.comparisons])
+        if score.untyped:
+            section.notes.append("Not typed in both parties: " + ", ".join(score.untyped))
+        if haplotypes and haplotypes.summary:
+            section.notes.append(haplotypes.summary)
+        sections.append(section)
+
+    if eplets is not None:
+        section = ReportSection(
+            "eplet_mismatch", "Antigen vs eplet mismatch (HLAMatchmaker principle)",
+            ["Locus", "Antigen MM", "Eplet MM", "Risk", "Mismatched eplets"],
+            [[r.locus, str(r.antigen_mismatches), str(r.eplet_mismatches), r.risk,
+              ", ".join(r.mismatched_eplets) or "-"] for r in eplets.loci])
+        if eplets.unmapped_alleles:
+            section.notes.append("No eplet data (indeterminate): "
+                                 + ", ".join(eplets.unmapped_alleles))
+        section.notes.append("Eplet table and risk cut-offs as configured; the "
+                             "built-in ones are illustrative.")
+        sections.append(section)
+
+    if antibody_eplets is not None:
+        section = ReportSection(
+            "antibody_eplets", "Antibody epitope (eplet) analysis",
+            ["Eplet", "Class", "Explains", "Positive beads", "Also on negative beads"],
+            [[c.eplet, c.hla_class, "yes" if c.explains else "",
+              ", ".join(c.positive_beads), ", ".join(c.negative_beads) or "-"]
+             for c in antibody_eplets.candidates if c.consistent])
+        if antibody_eplets.unexplained:
+            section.notes.append("Positive beads not explained: "
+                                 + ", ".join(antibody_eplets.unexplained))
+        for allele, eplet, beads in antibody_eplets.donor_hits:
+            section.notes.append(f"Donor {allele} carries {eplet} "
+                                 f"(positive beads {', '.join(beads)})")
+        section.notes.append("Interpretation aid for review, not a call.")
+        sections.append(section)
+
+    return VxmReport(
+        generated=generated or datetime.now().astimezone().isoformat(timespec="seconds"),
+        verdict=verdict,
+        verdict_text=VERDICT_TEXT[verdict],
+        settings=list(settings),
+        sections=sections,
+        interpretation=list(interpretation or []),
+        comments=comments.strip())
+
+
+def report_to_xml(report: VxmReport) -> bytes:
+    """The report as UTF-8 XML, for an LIS or a records system."""
+    import xml.etree.ElementTree as ET
+    root = ET.Element("virtualCrossmatchReport",
+                      {"generated": report.generated, "schemaVersion": "1"})
+    settings = ET.SubElement(root, "settings")
+    for name, value in report.settings:
+        ET.SubElement(settings, "setting", {"name": name}).text = value
+    ET.SubElement(root, "verdict", {"result": report.verdict}).text = report.verdict_text
+    for section in report.sections:
+        node = ET.SubElement(root, "section", {"id": section.key, "title": section.title})
+        for row in section.rows:
+            row_node = ET.SubElement(node, "row")
+            for column, value in zip(section.columns, row):
+                ET.SubElement(row_node, "field", {"name": column}).text = value
+        for note in section.notes:
+            ET.SubElement(node, "note").text = note
+    interpretation = ET.SubElement(root, "interpretation")
+    for line in report.interpretation:
+        ET.SubElement(interpretation, "line").text = line
+    ET.SubElement(root, "comments").text = report.comments
+    ET.SubElement(root, "disclaimer").text = report.disclaimer
+    ET.indent(root)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+_VERDICT_COLOURS = {"POSITIVE": "#b3261e", "INDETERMINATE": "#9a6700",
+                    "NEGATIVE": "#1e7a46"}
+
+
+class _PdfKit:
+    """Shared look for every PDF this module writes (needs reportlab)."""
+
+    def __init__(self) -> None:
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4
+            from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+            from reportlab.lib.units import mm
+            from reportlab import platypus
+        except ImportError as exc:
+            raise RuntimeError("PDF export needs reportlab (pip install reportlab)") from exc
+        from xml.sax.saxutils import escape
+        self.colors, self.mm, self.A4, self.pl, self._escape = colors, mm, A4, platypus, escape
+        styles = getSampleStyleSheet()
+        self.title = styles["Title"]
+        self.body = ParagraphStyle("body", parent=styles["BodyText"], fontSize=9, leading=12)
+        self.cell = ParagraphStyle("cell", parent=self.body, fontSize=8, leading=10)
+        self.head = ParagraphStyle("head", parent=self.cell, fontName="Helvetica-Bold")
+        self.h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontSize=12,
+                                 spaceBefore=10, spaceAfter=4)
+        self.width = A4[0] - 30 * mm
+        self.line = colors.HexColor("#999999")
+        self.shade = colors.HexColor("#eeeeee")
+
+    def p(self, text: str, style=None):
+        return self.pl.Paragraph(self._escape(text), style or self.body)
+
+    def heading(self, text: str):
+        return self.pl.Paragraph(self._escape(text), self.h2)
+
+    def grid(self, columns: list[str], rows: list[list[str]], widths=None, extra=()):
+        data = [[self.p(c, self.head) for c in columns]] + \
+               [[self.p(v, self.cell) for v in r] for r in rows]
+        widths = widths or [self.width / len(columns)] * len(columns)
+        table = self.pl.Table(data, colWidths=widths, repeatRows=1, hAlign="LEFT")
+        table.setStyle(self.pl.TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.4, self.line),
+            ("BACKGROUND", (0, 0), (-1, 0), self.shade),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2), *extra]))
+        return table
+
+    def boxed(self, rows: list, colour: str, widths=None):
+        table = self.pl.Table(rows, colWidths=widths or [self.width])
+        table.setStyle(self.pl.TableStyle([
+            ("BOX", (0, 0), (-1, -1), 1.5, self.colors.HexColor(colour)),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        return table
+
+    def section(self, title: str, flowables: list) -> list:
+        """A title kept with what follows it, never alone at a page foot."""
+        return [self.pl.KeepTogether([self.heading(title), *flowables[:1]]), *flowables[1:]]
+
+    def build(self, story: list, title: str, footer: str) -> bytes:
+        mm, A4 = self.mm, self.A4
+
+        def draw_footer(canvas, doc) -> None:
+            canvas.saveState()
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(self.colors.HexColor("#666666"))
+            canvas.drawString(15 * mm, 9 * mm, footer)
+            canvas.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
+            canvas.restoreState()
+
+        buffer = io.BytesIO()
+        self.pl.SimpleDocTemplate(
+            buffer, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm,
+            topMargin=15 * mm, bottomMargin=17 * mm, title=title).build(
+            story, onFirstPage=draw_footer, onLaterPages=draw_footer)
+        return buffer.getvalue()
+
+
+def report_to_pdf(report: VxmReport) -> bytes:
+    """The crossmatch report as an A4 PDF (needs reportlab), built in memory."""
+    kit = _PdfKit()
+    colour = _VERDICT_COLOURS[report.verdict]
+    verdict = kit.pl.Paragraph(report.verdict, type(kit.body)(
+        "verdict", parent=kit.body, fontSize=18, leading=22, fontName="Helvetica-Bold",
+        textColor=kit.colors.HexColor(colour)))
+    story = [kit.pl.Paragraph("HLA Virtual Crossmatch Report", kit.title),
+             kit.p(f"Generated {report.generated}"), kit.pl.Spacer(1, 6),
+             kit.boxed([[verdict], [kit.p(report.verdict_text)]], colour)]
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
+    for section in report.sections:
+        block = [kit.grid(section.columns, section.rows)] if section.rows else []
+        block += [kit.p("- " + note, kit.cell) for note in section.notes]
+        story += kit.section(section.title, block or [kit.p("-")])
+    story += kit.section("Interpretation",
+                         [kit.p("- " + line) for line in report.interpretation] or [kit.p("-")])
+    story += kit.section("Reviewer comments", [kit.p(report.comments or "None.")])
+    story += [kit.pl.Spacer(1, 10), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, "HLA Virtual Crossmatch Report",
+                     f"HLA virtual crossmatch - {report.verdict} - generated {report.generated}")
+
+
+# --- HLA typing report (one party) ----------------------------------------------
+# Unlike the crossmatch export, this is the lab's own document for ONE person,
+# so it MAY carry identifiers — but only the ones the user typed and chose to
+# print, passed in by the caller. Nothing is read from a file or kept.
+
+TYPING_REPORT_DISCLAIMER = (
+    "Generated from the typing entered in the HLA virtual crossmatch tool. "
+    "Serology, G and P groups follow the serology source listed above. "
+    "For review and sign-out by qualified laboratory staff.")
+
+
+@dataclass
+class TypingReportRow:
+    locus: str
+    entry: str                     # "" for a second position not reported
+    g_group: str
+    p_group: str
+    serology: str
+    note: str = ""
+
+
+@dataclass
+class HlaTypingReport:
+    party: str                     # "Donor" | "Recipient"
+    generated: str
+    settings: list[tuple[str, str]]
+    rows: list[TypingReportRow]
+    ambiguities: list[TypingGroups]
+    identification: list[tuple[str, str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)   # entries not placed in the grid
+    antibodies: list[tuple[str, str, int]] = field(default_factory=list)  # class, name, MFI
+    mfi_cutoff: int | None = None
+    cpra: str = ""
+    cpra_basis: str = ""
+    comments: str = ""
+    disclaimer: str = TYPING_REPORT_DISCLAIMER
+
+
+def _short_list(items: list[str], limit: int = 3) -> str:
+    if not items:
+        return "-"
+    if len(items) <= limit:
+        return " / ".join(items)
+    return f"{' / '.join(items[:limit])} … ({len(items)})"
+
+
+def antibody_class(specificity: str) -> str:
+    """'I' or 'II' from a vendor name or target ("DR7", "DQA1*05", "B7")."""
+    name = vendor_name(specificity).upper()
+    return "II" if name.startswith(("DR", "DQ", "DP")) else "I"
+
+
+def build_typing_report(party: str, entries: list[str], *,
+                        settings: list[tuple[str, str]],
+                        identification: list[tuple[str, str]] | None = None,
+                        antibodies: list[AntibodyResult] | None = None,
+                        mfi_cutoff: int | None = None,
+                        cpra: float | None = None, cpra_basis: str = "",
+                        comments: str = "",
+                        generated: str | None = None) -> HlaTypingReport:
+    """One party's typing at allele / G / P / serology level, as a report.
+
+    Recipient: `antibodies` at or above `mfi_cutoff` are listed by class as
+    the positive specificities, and a cPRA the user entered (calculated
+    elsewhere, e.g. the UNOS calculator) is printed with its basis.
+    """
+    from datetime import datetime
+    rows: list[TypingReportRow] = []
+    ambiguities: list[TypingGroups] = []
+    grouped = group_typing(entries)       # a third entry at a gene -> a note
+    for gene, typed in grouped.typing.items():
+        for position in range(2):
+            if position >= len(typed):
+                rows.append(TypingReportRow(gene, "", "", "", "",
+                                            "one typing reported (homozygous or "
+                                            "not distinguished)"))
+                continue
+            entry = typed[position]
+            groups = typing_groups(entry)
+            call = allele_to_serology(entry)
+            serology = call.antigen or "/".join(call.candidates) or "-"
+            if call.antigen and call.broad:
+                serology += f" ({call.broad})"
+            g = groups.g_code or (f"{len(groups.g_groups)} possible"
+                                  if groups.g_groups else "-")
+            note = groups.note or ("" if groups.kind == "allele" else groups.kind)
+            if call.status not in ("mapped",) and call.note:
+                note = "; ".join(filter(None, (note, call.note)))
+            rows.append(TypingReportRow(gene, entry, g, _short_list(groups.p_groups),
+                                        serology, note))
+            if groups.ambiguous or is_mac(entry):
+                ambiguities.append(groups)
+
+    positives: list[tuple[str, str, int]] = []
+    if antibodies:
+        for a in sorted(antibodies, key=lambda a: -a.mfi):
+            if mfi_cutoff is None or a.mfi >= mfi_cutoff:
+                positives.append((antibody_class(a.specificity),
+                                  vendor_name(a.specificity), a.mfi))
+    return HlaTypingReport(
+        party=party,
+        generated=generated or datetime.now().astimezone().isoformat(timespec="seconds"),
+        settings=list(settings), rows=rows, ambiguities=ambiguities,
+        identification=list(identification or []), notes=list(grouped.notes),
+        antibodies=positives,
+        mfi_cutoff=mfi_cutoff,
+        cpra="" if cpra is None else f"{cpra:g}%", cpra_basis=cpra_basis.strip(),
+        comments=comments.strip())
+
+
+def typing_report_to_pdf(report: HlaTypingReport) -> bytes:
+    """The typing report as an A4 PDF: one row per typing, grouped by locus."""
+    kit = _PdfKit()
+    colors, pl = kit.colors, kit.pl
+    story = [pl.Paragraph(f"HLA Typing Report — {report.party}", kit.title),
+             kit.p(f"Generated {report.generated}"), pl.Spacer(1, 6)]
+
+    if report.identification:
+        cells = [[kit.p(label, kit.head), kit.p(value or "-", kit.cell)]
+                 for label, value in report.identification]
+        pairs = [cells[i] + (cells[i + 1] if i + 1 < len(cells) else ["", ""])
+                 for i in range(0, len(cells), 2)]
+        w = kit.width
+        table = pl.Table(pairs, colWidths=[w * .18, w * .32, w * .18, w * .32])
+        table.setStyle(pl.TableStyle([
+            ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#555555")),
+            ("BACKGROUND", (0, 0), (0, -1), kit.shade),
+            ("BACKGROUND", (2, 0), (2, -1), kit.shade),
+            ("INNERGRID", (0, 0), (-1, -1), 0.3, kit.line)]))
+        story += kit.section(f"{report.party} identification", [table])
+
+    # The typing grid: two rows per locus, the locus cell spanning both.
+    columns = ["Locus", "Typing", "G group", "P group", "Serology", "Note"]
+    widths = [kit.width * f for f in (.09, .19, .17, .19, .13, .23)]
+    rows, spans, first, shade = [], [], 0, False
+    for i, r in enumerate(report.rows):
+        new_locus = i == 0 or r.locus != report.rows[i - 1].locus
+        if new_locus:
+            first, shade = i, not shade if i else False
+            spans.append(("LINEABOVE", (0, i + 1), (-1, i + 1), 1, colors.black))
+        last = i + 1 == len(report.rows) or report.rows[i + 1].locus != r.locus
+        if last and i > first:
+            spans.append(("SPAN", (0, first + 1), (0, i + 1)))
+        if shade:
+            spans.append(("BACKGROUND", (1, i + 1), (-1, i + 1), colors.HexColor("#f6f6f6")))
+        rows.append([r.locus if new_locus else "", r.entry or "—", r.g_group,
+                     r.p_group, r.serology, r.note])
+    spans.append(("VALIGN", (0, 1), (0, -1), "MIDDLE"))
+    story += kit.section("HLA typing", [kit.grid(columns, rows, widths, spans)])
+    for note in report.notes:
+        story.append(kit.p("NOT IN THE TABLE — " + note, kit.head))
+    story.append(kit.p("G group: identical in the antigen-recognition domain "
+                       "(exons 2/3 class I, exon 2 class II) at the nucleotide "
+                       "level. P group: identical protein in that domain.", kit.cell))
+
+    if report.party == "Recipient":
+        cutoff = f" (MFI ≥ {report.mfi_cutoff})" if report.mfi_cutoff else ""
+        by_class = {c: [(n, m) for k, n, m in report.antibodies if k == c] for c in ("I", "II")}
+        longest = max(len(by_class["I"]), len(by_class["II"]), 1)
+        table_rows = []
+        for i in range(longest):
+            row = []
+            for c in ("I", "II"):
+                row += list(map(str, by_class[c][i])) if i < len(by_class[c]) else ["", ""]
+            table_rows.append(row)
+        if not report.antibodies:
+            table_rows = [["None", "", "None", "", ]]
+        w = kit.width / 4
+        block = [kit.grid(["Class I", "MFI", "Class II", "MFI"], table_rows, [w] * 4,
+                          [("LINEAFTER", (1, 0), (1, -1), 1.2, colors.black)])]
+        cpra = report.cpra or "not entered"
+        block += [pl.Spacer(1, 6), kit.boxed(
+            [[kit.p(f"cPRA: {cpra}", type(kit.body)(
+                "cpra", parent=kit.body, fontSize=13, leading=16,
+                fontName="Helvetica-Bold"))],
+             [kit.p(report.cpra_basis or "Basis of the cPRA not stated.", kit.cell)]],
+            "#555555")]
+        unacceptable = ", ".join(n for _, n, _ in report.antibodies) or "none"
+        block.append(kit.p(f"Unacceptable antigens{cutoff}: {unacceptable}", kit.cell))
+        story += kit.section(f"Positive antibody specificities{cutoff}", block)
+
+    if report.ambiguities:
+        amb_rows = [[g.entry, g.kind, ", ".join(g.alleles) or "-",
+                     ", ".join(g.p_groups) or "-", "/".join(g.serology) or "-",
+                     f"{len(g.g_groups)}: " + ", ".join(g.g_groups[:12])
+                     + (" …" if len(g.g_groups) > 12 else "")]
+                    for g in report.ambiguities]
+        widths = [kit.width * f for f in (.12, .14, .18, .16, .1, .3)]
+        story += kit.section("Ambiguity list", [
+            kit.grid(["Typing", "Kind", "Alleles", "P groups", "Serology", "G groups"],
+                     amb_rows, widths),
+            kit.p("NMDP codes and entries with more than one possible protein "
+                  "(P group) or antigen. A 2-field allele spanning several G groups "
+                  "is resolution, not ambiguity, and is not listed.", kit.cell)])
+
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
+    story += kit.section("Comments", [kit.p(report.comments or "None.")])
+    story += [pl.Spacer(1, 18), kit.p("Reviewed by: ______________________    "
+                                      "Date: ______________", kit.body),
+              pl.Spacer(1, 8), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, f"HLA Typing Report - {report.party}",
+                     f"HLA typing report - {report.party} - generated {report.generated}")
 
 
 # ---------------------------------------------------------------------------

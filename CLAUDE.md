@@ -19,7 +19,24 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   unacceptable-antigen derivation, broad/split-aware crossmatch, report formatting.
 - `app.py` — the Streamlit UI. It only builds the screen; it imports all logic
   from `hla_vxm.py`. Keep this engine/UI separation intact.
-- `requirements.txt` — dependencies (streamlit).
+- `requirements.txt` — dependencies (streamlit, openpyxl, pdfplumber,
+  reportlab, hla-serologic-converter).
+
+## App layout (`app.py`)
+- Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
+  cutoff, DQ/DP mode, positives only), and the active reference data.
+- A status strip (Data -> Review -> Result -> Report) above five tabs:
+  ① Data (identifiers, typing files, antibody report, Luminex raw),
+  ② Review (the three input boxes, typing comparison),
+  ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
+  Match grade / Eplets), ④ Interpretation & export (interpretation, lab
+  comments, PDF + XML), ⚙ Reference data (IMGT WMDA, eplet table, lot file).
+- ⚙ Reference data is FILLED FIRST in code though shown last: every other
+  stage reads the serology source and tables it sets.
+- Results are recomputed on every change (`run_analysis`); there is no run
+  button, so nothing on screen can be stale.
+- "Use as … →" also stores the full bead panel (`panel`, negatives
+  included) for the antibody eplet analysis, from a report or Luminex raw.
 
 ## Domain logic (so edits stay correct)
 - A donor allele (e.g. `A*02:01`) maps to a serologic antigen (`A2`).
@@ -35,8 +52,15 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   (UNet "DQA1*05") cannot rule an antibody out, so it counts as a match.
 - `antibody_targets` turns one specificity into crossmatch targets: antigens
   for class I / DRB / DQB1 (alleles converted), alleles for DQA1/DPA1/DPB1.
-  A heterodimer bead ("DQA1*05:01/DQB1*02:01") counts BOTH chains, because
-  the bead alone cannot say which chain the antibody sees (may over-call).
+- DQ / DP chain mode (`chain_mode`, sidebar option; labs differ):
+  "separate" — a heterodimer bead ("DQA1*05:01/DQB1*02:01") counts for EACH
+  chain at the vendor's level (alpha first field, DQB1 serology, DPB1 first
+  field); either chain in the donor is a hit (may over-call).
+  "complex" — when the molecular name gives both chains it is ONE antigen
+  (`heterodimer_hits`): the donor must carry both, any alpha with any beta
+  (cis or trans). A chain the donor was not typed for, or a serology-only
+  beta ("DQ2"), cannot rule it out and counts. Without a molecular name only
+  the serology is known, so both modes read the antibody the same way.
 - Eplet mismatch (HLAMatchmaker principle, `eplet_mismatch`): a donor eplet is a
   mismatch only if it is absent from ALL of the recipient's own alleles of the
   same HLA class (intra- and inter-locus). Reported per locus beside the classic
@@ -55,7 +79,61 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - hla-sero statuses: mapped -> used; assumed -> used + note; null -> no
   antigen + note; ambiguous / not-found / anything else -> indeterminate.
   DQA1/DPA1/DPB1 have no classical serology (see allele-level antibodies).
+- `use_imgt_files()` loads a lab's UPLOADED WMDA files (four files or a
+  zip of the release's wmda folder, `wmda_files_from_uploads`). They are
+  public reference files, not patient data; they sit in a temporary folder
+  only while hla-sero reads them. Cached by content hash.
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
+
+## Antibody eplet analysis (`eplet_antibody_analysis`)
+- Input: the FULL bead panel (negatives included; `ab_full` in the app),
+  each bead's allele (molecular name; a vendor-serology-only bead is listed,
+  not analysed), the recipient's typing, and an eplet table the LAB supplies
+  (`parse_eplet_table`; HLA Eplet Registry). Never bundle registry data; the
+  `EPLETS` demo table is labelled illustrative wherever it is offered.
+- Candidate eplet: on a positive bead and on NONE of the recipient's alleles.
+  Consistent: no negative bead carries it. "Explains": greedy set cover of
+  the positive beads by consistent eplets; leftover positives are listed.
+- Class I and class II are analysed apart. A DQ/DP bead's eplets are the
+  union of its two chains. Missing table entries (bead, recipient, donor)
+  are listed — a missing recipient allele means a self eplet could be
+  proposed. Donor alleles carrying a consistent eplet are shown.
+- It is an interpretation aid for review, not a call; the UI says so.
+
+## Report export (`build_report`, `report_to_xml`, `report_to_pdf`)
+- One `VxmReport` (settings, typings + serology, antibodies, DSA, typing
+  trace, match grade, eplets, interpretation, reviewer comments,
+  disclaimer), two writers, built in memory for `st.download_button`.
+- `crossmatch_verdict`: POSITIVE (any DSA) / INDETERMINATE (no DSA but an
+  unmapped donor entry) / NEGATIVE. Never a green NEGATIVE over a gap.
+- NO patient identifiers in the crossmatch export — `build_report` never
+  receives them (the typing report is the opt-in exception, see below).
+  A report built while example inputs remain says so in its settings.
+- `eplet_mismatch(..., table)` uses the lab's eplet table when one is
+  loaded; otherwise the illustrative `EPLETS`, and the report says which.
+
+## NMDP codes, G / P groups (`expand_mac`, `typing_groups`, `use_mac_table`)
+- An NMDP code ("A*02:AB") expands with the NMDP table (numer.v3): a bare
+  subtype keeps the family (A*02:01/A*02:02), one with its own first field
+  replaces it ("01:01/02:01"). "XX" is NOT a code here; hla-sero reads it.
+- NMDP ADDS codes and never changes one, so an old table is incomplete, not
+  wrong: an unknown code is flagged, never guessed. The app downloads the
+  table at most daily (`download_mac_table`, explicit network call), or
+  takes an upload; a failed download is remembered for the session.
+- `allele_to_serology` reads an NMDP code: one antigen across its alleles ->
+  mapped; otherwise ambiguous (candidates) -> indeterminate, never dropped.
+- G / P need the IPD-IMGT/HLA source (`allele_groups`). A 2-field allele
+  spans several G groups — resolution, not ambiguity. "Ambiguous" means more
+  than one P group or antigen. Conversion to a G or P code only where ONE
+  exists; the rest stay as codes and are listed.
+
+## Typing report (`build_typing_report`, `typing_report_to_pdf`)
+- One party: locus grid (two rows per locus: typing, G, P, serology, note),
+  ambiguity list, settings, comments, sign-off line. A third entry at a gene
+  is listed under the table, not dropped.
+- Recipient: positive specificities (>= cutoff) by class I / II side by
+  side, unacceptable antigens, and a cPRA the USER enters with its basis
+  (it is calculated elsewhere, e.g. the OPTN calculator; we do not compute it).
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
@@ -85,8 +163,11 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - Patient identifiers (name, sample ID, MRN/donor ID, DOB) are TYPED by the
   user, only to pick/confirm the right report in a multi-patient file.
   `identifiers_found` only SEARCHES a page for them and returns found/not
-  found. Never read identifiers out of a file, never store, log, display or
-  export them, and never write uploads to disk — `app.py` works in memory only.
+  found. Never read identifiers out of a file, never store, log or display
+  them, and never write uploads to disk — `app.py` works in memory only.
+  ONE exception (user request): the TYPING report PDF prints the identifiers
+  the user typed, only when they tick "Print the identifiers…". Never in the
+  crossmatch export (PDF/XML), a file name, a log or on disk.
 - Identification rule (`identity_confirmed`, set by the lab): a deceased
   donor is identified by the UNOS donor ID alone; a patient or living donor
   needs at least TWO matching identifiers, and first + last name together
@@ -94,6 +175,39 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - A report that does not meet the rule needs an explicit user confirmation
   before its typing is used; several reports with nothing typed means the
   user picks one. Never guess silently.
+
+## LIS antibody reports (`align_rows_to_header`, `_header_pairs`)
+- An LIS final report prints Class I and Class II lists SIDE BY SIDE
+  ("Antibody Class I | MFI Class I | Antibody Class II | MFI Class II").
+  Every MFI column gets the specificity column before it; reading one pair
+  only would drop a whole class silently. "Raw MFI | Normalized MFI" with one
+  specificity column stays a single pair.
+- PDF cells are placed under the nearest header column by x position: the
+  two lists need not share a baseline.
+- A molecular name (same cell "B52 (B*52:01:01)", either order, or a
+  "Molecular" column) is kept at 2 fields and SHOWN as "B52 (B*52:01)".
+- Antibodies are COMPARED by the vendor's serologic name, never the molecular
+  name (lab rule): the bead panel is defined in serology, typed alleles far
+  outnumber beads, and deceased donors are still reported in serology.
+  "Cw17 (C*17:02)" is anti-Cw17 and meets any donor Cw17.
+- DP / DQA vendor names ("DP23", "DQA5", `allele_level_shorthand`) have no WHO
+  serology: compared with the donor at the FIRST field (DPB1*23, DQA1*05).
+  `vendor_name` turns them back into the vendor's label for display.
+
+## Typing -> serology -> antibody trace (`trace_typing`)
+- Each donor entry: G code (or allele) -> serology (active source) -> the
+  antibody list, direct or via its broad. hla-sero expands a G group to its
+  alleles; the built-in table reads a G code by its first allele.
+- An entry that leaves that path (assumed, ambiguous, not-found,
+  no-equivalent, null) is listed with the REASON and the comparison PATHS
+  still open — candidate antigens, the allele without its G, the 2-field
+  allele, the allele family — each checked against the antibody list.
+- A path that reaches an antibody is a lead for review, not a call: the
+  crossmatch keeps that entry indeterminate.
+- Demo values: loading any file clears the inputs still holding the built-in
+  examples (`apply_input`), and Step 2 warns while any example remains. An
+  example antibody beside a real typing would show a DSA of no patient.
+- Escape "*" (`md_safe`) in any Markdown message listing alleles.
 
 ## Typing reports (`read_typing_pdf`, `parse_typing_report`)
 - Tried in order: LAB TABLE (locus-header grid, cells "*02:01:01 (A2)"; only

@@ -57,7 +57,8 @@ def imgt(tmp_path):
 
 def test_builtin_is_the_default():
     assert v.serology_source() == "built-in illustrative table"
-    assert v.allele_to_serology("B*15:01") == v.SerologyCall("B*15:01", "B62", "B15")
+    call = v.allele_to_serology("B*15:01")
+    assert (call.allele, call.antigen, call.broad) == ("B*15:01", "B62", "B15")
 
 
 def test_imgt_reads_alleles_the_builtin_table_lacks(imgt):
