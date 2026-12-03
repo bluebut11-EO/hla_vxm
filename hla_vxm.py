@@ -1582,8 +1582,9 @@ def _date_variants(value: str) -> list[str]:
 def identifiers_found(text: str, identifiers: dict[str, str]) -> dict[str, bool]:
     """Which of the typed identifiers appear in `text` (field -> found).
 
-    Matching ignores case and punctuation. A name matches when every word of
-    it appears ("Jane Doe" finds "DOE, JANE"). Empty fields are skipped.
+    Matching ignores case and punctuation. A name needs first AND last name,
+    and matches when every word of it appears ("Jane Doe" finds "DOE, JANE");
+    a single word never counts. Empty fields are skipped.
     """
     haystack = _norm_words(text)
     words = set(haystack.split())
@@ -1594,12 +1595,28 @@ def identifiers_found(text: str, identifiers: dict[str, str]) -> dict[str, bool]
             continue
         if name == "name":
             parts = _norm_words(value).split()
-            found[name] = bool(parts) and all(p in words for p in parts)
+            found[name] = len(parts) >= 2 and all(p in words for p in parts)
         elif name == "dob":
             found[name] = any(_norm_words(v) in haystack for v in _date_variants(value))
         else:
             found[name] = _norm_words(value) in haystack
     return found
+
+
+# How much has to match before a report is accepted as this person's.
+IDENTIFIERS_REQUIRED = 2
+
+
+def identity_confirmed(found: dict[str, bool], deceased_donor: bool = False) -> bool:
+    """Lab rule: does what was found identify the person?
+
+    Deceased donor: the UNOS donor ID alone is enough.
+    Patient or living donor: at least two identifiers must match; the name
+    (first + last) counts as one.
+    """
+    if deceased_donor:
+        return found.get("unos_id", False)
+    return sum(found.values()) >= IDENTIFIERS_REQUIRED
 
 
 # ---------------------------------------------------------------------------

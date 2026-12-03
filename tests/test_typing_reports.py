@@ -191,3 +191,27 @@ def test_eplet_mismatch_accepts_dp_alleles():
                            v.Recipient("R", alleles=["A*02:01"]))
     assert [r.locus for r in res.loci] == ["A", "DP"]
     assert res.loci[1].risk == "indeterminate"
+
+
+def test_identity_rule_two_identifiers_for_patients():
+    text = "DOE, JANE   HL-00-0001   DOB 03/07/1980"
+    one = v.identifiers_found(text, {"name": "Jane Doe", "mrn": "999"})
+    two = v.identifiers_found(text, {"name": "Jane Doe", "sample_id": "HL-00-0001"})
+    assert not v.identity_confirmed(one)            # name only -> 1 of 2
+    assert v.identity_confirmed(two)
+    # a different patient's MRN entered alongside still needs two real matches
+    mixed = v.identifiers_found(text, {"name": "Jane Doe", "dob": "1980-03-07", "mrn": "1"})
+    assert v.identity_confirmed(mixed) and mixed["mrn"] is False
+
+
+def test_name_needs_first_and_last():
+    assert v.identifiers_found("DOE, JANE", {"name": "Doe"}) == {"name": False}
+    assert v.identifiers_found("DOE, JANE", {"name": "jane doe"}) == {"name": True}
+
+
+def test_deceased_donor_unos_id_alone():
+    text = "PrintFormatedDonorSummary.aspx?don_id=SYN0001&match_id=1"
+    found = v.identifiers_found(text, {"unos_id": "SYN0001"})
+    assert v.identity_confirmed(found, deceased_donor=True)
+    assert not v.identity_confirmed(v.identifiers_found(text, {"unos_id": "SYN0002"}),
+                                    deceased_donor=True)
