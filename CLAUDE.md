@@ -104,17 +104,25 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - PDF cells are placed under the nearest header column by x position: the
   two lists need not share a baseline.
 - A molecular name (same cell "B52 (B*52:01:01)", either order, or a
-  "Molecular" column) is kept at 2 fields and shown as "B52 (B*52:01)".
-  Class I/DR/DQ still crossmatch on the serology; DQA1/DPA1/DPB1 use the allele.
-- Vendor bead NAMES (`DEFAULT_BEAD_NAMES`, `set_bead_names`): One Lambda
-  labels some beads with serology-like names that are ONE allele — Cw17 is
-  the C*17:02 bead, DP23 is DPB1*23:01 (lab-confirmed). They are matched
-  allele to allele, never through serology: IMGT reads C*17:01 as Cw17 too,
-  and the bead does not test it. A serology-only donor entry ("Cw17") cannot
-  rule the allele out, so it counts as a hit. The lab edits the table per
-  session in the sidebar; the report's own molecular name wins over it.
-- A DP/DQA name NOT in that table ("DP4", "DQA5", `allele_level_shorthand`)
-  is read at 1 field (DPB1*04, DQA1*05) — may over-call, never under-call.
+  "Molecular" column) is kept at 2 fields and SHOWN as "B52 (B*52:01)".
+- Antibodies are COMPARED by the vendor's serologic name, never the molecular
+  name (lab rule): the bead panel is defined in serology, typed alleles far
+  outnumber beads, and deceased donors are still reported in serology.
+  "Cw17 (C*17:02)" is anti-Cw17 and meets any donor Cw17.
+- DP / DQA vendor names ("DP23", "DQA5", `allele_level_shorthand`) have no WHO
+  serology: compared with the donor at the FIRST field (DPB1*23, DQA1*05).
+  `vendor_name` turns them back into the vendor's label for display.
+
+## Typing -> serology -> antibody trace (`trace_typing`)
+- Each donor entry: G code (or allele) -> serology (active source) -> the
+  antibody list, direct or via its broad. hla-sero expands a G group to its
+  alleles; the built-in table reads a G code by its first allele.
+- An entry that leaves that path (assumed, ambiguous, not-found,
+  no-equivalent, null) is listed with the REASON and the comparison PATHS
+  still open — candidate antigens, the allele without its G, the 2-field
+  allele, the allele family — each checked against the antibody list.
+- A path that reaches an antibody is a lead for review, not a call: the
+  crossmatch keeps that entry indeterminate.
 - Demo values: loading any file clears the inputs still holding the built-in
   examples (`apply_input`), and Step 2 warns while any example remains. An
   example antibody beside a real typing would show a DSA of no patient.

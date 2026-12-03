@@ -183,8 +183,11 @@ class SerologyCall:
     allele: str
     antigen: str | None            # None -> no antigen (see status)
     broad: str | None = None       # broad parent when the antigen is a split
-    status: str = "mapped"         # "mapped" | "assumed" | "null" | "unmapped"
+    status: str = "mapped"         # "mapped" | "assumed" | "null" | "ambiguous" |
+                                   # "not-found" | "no-equivalent" | "unmapped"
     note: str = ""
+    candidates: tuple[str, ...] = ()   # antigens an ambiguous name could be
+    resolved_as: str = ""          # "G group (161 alleles)", "exact allele", ...
 
 
 class SerologyUnavailable(RuntimeError):
@@ -197,10 +200,17 @@ class BuiltinSerology:
 
     def call(self, allele: str) -> SerologyCall:
         antigen = SEROLOGIC_EQUIVALENTS.get(allele)
+        resolved = "exact allele"
+        if antigen is None and "*" in allele:
+            # The table is 2-field; a G group is named after its first allele.
+            short = two_field(allele.rstrip("G"))
+            antigen = SEROLOGIC_EQUIVALENTS.get(short)
+            resolved = f"read as {short}"
         if antigen is None:
-            return SerologyCall(allele, None, status="unmapped",
+            return SerologyCall(allele, None, status="not-found",
                                 note="not in the built-in table")
-        return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen))
+        return SerologyCall(allele, antigen, SPLIT_TO_BROAD.get(antigen),
+                            resolved_as=resolved)
 
     def broad(self, prefix: str, number: str) -> str | None:
         return SPLIT_TO_BROAD.get(prefix + number)
@@ -231,12 +241,16 @@ class ImgtSerology:
         if r.status in ("mapped", "assumed"):
             broad = r.broad if r.broad and r.broad != r.equivalent else None
             note = "WMDA 'assumed' serology" if r.status == "assumed" else ""
-            return SerologyCall(allele, r.equivalent, broad, r.status, note)
+            return SerologyCall(allele, r.equivalent, broad, r.status, note,
+                                resolved_as=r.resolved_as)
         if r.status == "null":
             return SerologyCall(allele, None, status="null",
-                                note="null allele, not expressed")
-        reason = r.status + (f": {r.note}" if r.note else "")
-        return SerologyCall(allele, None, status="unmapped", note=reason)
+                                note="null allele, not expressed",
+                                resolved_as=r.resolved_as)
+        candidates = tuple(r.equivalent.split("/")) if r.status == "ambiguous" else ()
+        return SerologyCall(allele, None, status=r.status or "unmapped",
+                            note=r.note, candidates=candidates,
+                            resolved_as=r.resolved_as)
 
     def broad(self, prefix: str, number: str) -> str | None:
         parent = self._db.split_broad.get((prefix, number))
@@ -490,53 +504,6 @@ def two_field(allele: str) -> str:
     return f"{gene}*{':'.join(fields.split(':')[:2])}" if fields else gene
 
 
-# Vendor bead NAMES that are not WHO serology. One Lambda labels some beads
-# with a serology-like name that is really one allele: "Cw17" is the
-# C*17:02 bead (there is no serologic Cw17), "DP23" is DPB1*23:01. Read as
-# serology they would match nothing, so they are looked up here first.
-# Only names the lab has confirmed belong here; the UI lets a lab extend the
-# list per session (set_bead_names). This is naming, not a lot's bead map.
-DEFAULT_BEAD_NAMES: dict[str, str] = {
-    "Cw17": "C*17:02",
-    "DP23": "DPB1*23:01",
-}
-_bead_names: dict[str, str] = dict(DEFAULT_BEAD_NAMES)
-
-
-def set_bead_names(names: dict[str, str]) -> None:
-    """Replace the bead-name -> allele table (keys compared case-insensitively)."""
-    global _bead_names
-    _bead_names = {k.strip(): normalize_allele(v) for k, v in names.items()
-                   if k.strip() and v.strip()}
-
-
-def bead_names() -> dict[str, str]:
-    return dict(_bead_names)
-
-
-def bead_name_allele(specificity: str) -> str | None:
-    """'Cw17' -> 'C*17:02' when the lab's bead-name table says so, else None."""
-    key = re.sub(r"^HLA-", "", specificity.strip(), flags=re.IGNORECASE).upper()
-    return next((allele for name, allele in _bead_names.items()
-                 if name.upper() == key), None)
-
-
-def parse_bead_names(text: str) -> tuple[dict[str, str], list[str]]:
-    """'Cw17 = C*17:02' per line -> ({name: allele}, lines not understood)."""
-    names: dict[str, str] = {}
-    bad: list[str] = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        m = re.fullmatch(r"\s*(?:HLA-)?([A-Za-z]+\d+)\s*(?:=|,|->|\t)\s*(\S+)\s*", line)
-        allele = normalize_allele(m.group(2)) if m else ""
-        if m and ALLELE_RE.fullmatch(allele):
-            names[m.group(1)] = allele
-        else:
-            bad.append(line.strip())
-    return names, bad
-
-
 def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
     """One antibody specificity -> (crossmatch targets, parts not understood).
 
@@ -555,14 +522,6 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
             part = f"{gene}*{part}"                   # "DPB1*04:01/04:02"
         if "*" in part:
             gene = normalize_allele(part).partition("*")[0]
-        if "*" not in part and bead_name_allele(part):
-            # "Cw17" bead -> exactly C*17:02. Not via serology: IMGT reads
-            # C*17:01 as Cw17 too, and the bead does not test C*17:01.
-            target = bead_name_allele(part)
-            gene = target.partition("*")[0]
-            if target not in targets:
-                targets.append(target)
-            continue
         if gene in ALLELE_LEVEL_GENES and "*" in part:
             target = normalize_allele(part)
         elif allele_level_shorthand(part):
@@ -668,6 +627,148 @@ def virtual_crossmatch(donor: Donor,
         serology_notes=notes,
         serology_source=serology_source(),
     )
+
+
+# ---------------------------------------------------------------------------
+# 3a. Typing -> serology -> antibody trace
+# ---------------------------------------------------------------------------
+#
+# Antibodies are reported in the VENDOR's serologic names: the bead panel is
+# defined in them, and there are far more typed alleles than beads. Deceased
+# donors are still reported in serology too. So every donor typing goes
+#   G code (or allele)  ->  serology  ->  antibody list
+# and an entry that leaves that path is listed with the reason and the
+# comparisons that are still possible, never dropped.
+
+@dataclass
+class ComparisonPath:
+    route: str                 # "candidate antigen", "read as allele", ...
+    via: str                   # what was looked up: "B*15:01", "DR14"
+    antigen: str | None        # serology it gives, or None
+    antibodies: list[str] = field(default_factory=list)   # "anti-DR14 (6100)"
+
+
+@dataclass
+class TypingTrace:
+    entry: str                 # as typed / reported
+    resolved_as: str           # "G group (161 alleles)", "serologic typing", ...
+    serology: str | None
+    broad: str | None
+    status: str
+    antibodies: list[str] = field(default_factory=list)   # matched on the main path
+    reason: str = ""           # why it left the main path ("" = it did not)
+    paths: list[ComparisonPath] = field(default_factory=list)
+
+    @property
+    def outside(self) -> bool:
+        return bool(self.reason)
+
+
+def _antibodies_for(antigen: str | None, ua: dict[str, int]) -> list[str]:
+    """Antibodies in the UA list that react with one serologic antigen."""
+    if not antigen:
+        return []
+    call = allele_to_serology(antigen)            # serologic name -> its broad
+    found = []
+    for name in dict.fromkeys(filter(None, (antigen, call.broad))):
+        if name in ua:
+            found.append(f"anti-{name} ({ua[name]})")
+    return found
+
+
+_VENDOR_PREFIX = {gene: name for name, gene in _SHORTHAND_GENES.items() if name != "DPB"}
+
+
+def vendor_name(target: str) -> str:
+    """'DPB1*23' -> 'DP23', 'DQA1*05' -> 'DQA5'; other names unchanged."""
+    gene, _, fields = target.partition("*")
+    if gene in _VENDOR_PREFIX and fields.isdigit():
+        return f"{_VENDOR_PREFIX[gene]}{int(fields)}"
+    return target
+
+
+def _allele_antibodies(allele: str, ua: dict[str, int]) -> list[str]:
+    return [f"anti-{vendor_name(t)} ({m})" for t, m in ua.items()
+            if "*" in t and alleles_match(allele, t)]
+
+
+def _path(route: str, via: str, ua: dict[str, int]) -> ComparisonPath:
+    call = allele_to_serology(via)
+    return ComparisonPath(route, via, call.antigen, _antibodies_for(call.antigen, ua))
+
+
+_REASONS = {
+    "ambiguous": "the alleles in this name map to different antigens",
+    "not-found": "name not found in the serology source",
+    "no-equivalent": "WMDA lists no serologic equivalent",
+    "unsupported": "code type not supported (e.g. NMDP MAC)",
+    "unparseable": "not a recognisable HLA name",
+    "unmapped": "no serologic equivalent",
+}
+
+
+def trace_typing(donor: Donor, recipient: Recipient,
+                 mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> list[TypingTrace]:
+    """One row per donor typing entry: how it reached the antibody list.
+
+    Entries that leave the G code -> serology path get a reason and the
+    comparison paths still open (candidate antigens, the allele without its
+    G, the 2-field allele, the allele family), each checked against the
+    antibody list. A path is a lead for the reviewer, not a call: the
+    crossmatch itself keeps such an entry indeterminate.
+    """
+    ua = unacceptable_antigens(recipient, mfi_cutoff)
+    rows: list[TypingTrace] = []
+    for raw in donor.alleles:
+        entry = raw.strip()
+        if not entry:
+            continue
+        sero = serologic_entry(entry)
+        if sero:
+            call = allele_to_serology(entry)
+            rows.append(TypingTrace(entry, "serologic typing", call.antigen,
+                                    call.broad, "serologic",
+                                    _antibodies_for(call.antigen, ua)))
+            continue
+
+        allele = normalize_allele(entry)
+        gene = allele.partition("*")[0]
+        if gene in ALLELE_LEVEL_GENES:
+            # No classical serology. The vendor names these beads by the
+            # first field ("DP23" = DPB1*23), so that is the comparison.
+            family = vendor_name(f"{gene}*{_allele_fields(allele)[0]}")
+            rows.append(TypingTrace(
+                entry, "vendor name (first field)", family, None,
+                "allele-level", _allele_antibodies(allele, ua)))
+            continue
+
+        call = allele_to_serology(allele)
+        row = TypingTrace(entry, call.resolved_as or ("G group" if allele.endswith("G")
+                                                       else "allele"),
+                          call.antigen, call.broad, call.status,
+                          _antibodies_for(call.antigen, ua))
+        if call.status == "assumed":
+            row.reason = "serology only ASSUMED by WMDA (no serologically tested allele)"
+        elif call.status == "null":
+            row.reason = "null allele, not expressed: nothing to compare"
+        elif call.antigen is None:
+            row.reason = _REASONS.get(call.status, call.status)
+            if call.note and call.status != "not-found":
+                row.reason += f" — {call.note}"
+            for cand in call.candidates:
+                row.paths.append(ComparisonPath(
+                    "candidate antigen", cand, cand, _antibodies_for(cand, ua)))
+            tried = {allele}
+            fields = _allele_fields(allele)
+            for route, via in (("read as allele, without G", allele[:-1]
+                                if allele.endswith("G") else ""),
+                               ("2-field allele", two_field(allele.rstrip("G"))),
+                               ("allele family (first field)", f"{gene}*{fields[0]}")):
+                if via and via not in tried:
+                    tried.add(via)
+                    row.paths.append(_path(route, via, ua))
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -1395,8 +1496,6 @@ def parse_antibody_table(rows: list[list[str]],
             spec, molecular = both
         elif ALLELE_RE.fullmatch(molecular_text.strip()):
             molecular = two_field(molecular_text)
-        elif bead_name_allele(spec):
-            molecular = bead_name_allele(spec)        # "Cw17" bead = C*17:02
         if mfi is None:
             report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
@@ -1527,18 +1626,10 @@ def antibodies_for_crossmatch(
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        if bead_name_allele(item.specificity) and item.molecular in (
-                "", bead_name_allele(item.specificity)):
-            # Keep the bead NAME ("Cw17"): typed back in, it still means that
-            # one bead allele, whereas "C*17:02" would be read as serology.
-            targets, failed = [item.specificity], []
-        elif item.molecular and (allele_gene(item.molecular) in ALLELE_LEVEL_GENES
-                                 or bead_name_allele(item.specificity)):
-            # "DP4 (DPB1*04:01)": the allele is the exact target. The report's
-            # own molecular name wins over the bead-name table.
-            targets, failed = [item.molecular], []
-        else:
-            targets, failed = antibody_targets(item.specificity)
+        # Always the vendor's serologic name: the bead panel is defined in
+        # it, and many more typed alleles exist than beads. The molecular
+        # name is shown beside it, never compared.
+        targets, failed = antibody_targets(item.specificity)
         if failed and item.specificity not in unconverted:
             unconverted.append(item.specificity)
         for target in targets:

@@ -40,11 +40,8 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     align_rows_to_header,
     cells_from_positions,
     allele_level_shorthand,
-    DEFAULT_BEAD_NAMES,
-    bead_name_allele,
-    bead_names,
-    parse_bead_names,
-    set_bead_names,
+    trace_typing,
+    vendor_name,
     extract_alleles,
     read_typing_pdf,
     parse_typing_report,
@@ -226,21 +223,6 @@ with st.sidebar:
                 use_builtin_serology()
     else:
         use_builtin_serology()
-    with st.expander("Vendor bead names"):
-        st.caption("Bead labels that look like serology but name ONE allele "
-                   "(One Lambda: Cw17 is the C*17:02 bead). Matched allele to "
-                   "allele, never through serology. One per line: name = allele. "
-                   "Kept for this session only.")
-        bead_text = st.text_area(
-            "Bead name = allele", key="bead_names_text", height=110,
-            value="\n".join(f"{k} = {v}" for k, v in DEFAULT_BEAD_NAMES.items()))
-        names, bad_lines = parse_bead_names(bead_text)
-        for line in bad_lines:
-            st.warning(f"Not understood: {line.replace('*', chr(92) + '*')}")
-    set_bead_names(names)
-    if st.session_state.get("_bead_names_used") != names:
-        st.session_state["_bead_names_used"] = names
-        st.session_state.pop("_ab_sig", None)   # re-read the antibody file
     import_positives_only = st.checkbox(
         "Import positives only", value=True,
         help="Uncheck to import every bead and filter them on screen. "
@@ -675,21 +657,16 @@ with tab_ab:
                 if converted:
                     st.markdown("**Used for crossmatch**")
                     st.dataframe(
-                        [{"Target": (f"{a.specificity} = {bead_name_allele(a.specificity)}"
-                                     if bead_name_allele(a.specificity) else a.specificity),
+                        [{"Target": vendor_name(a.specificity),
                           "MFI": a.mfi} for a in converted],
                         width="stretch", hide_index=True, height=260)
 
-            shorthand = [a.specificity for a in report.antibodies
-                         if not a.molecular and allele_level_shorthand(a.specificity)]
-            if shorthand:
-                st.info(
-                    "No molecular name for **" + ", ".join(shorthand) + "** (and not "
-                    "in the vendor bead names), so each is read at 1 field ("
-                    + md_safe(f"{shorthand[0]} → {allele_level_shorthand(shorthand[0])}")
-                    + ") and matches every donor allele in that group. This can "
-                    "over-call, never under-call. Add the bead to the vendor bead "
-                    "names, or wait for the report's molecular name, to make it exact.")
+            if any(allele_level_shorthand(a.specificity) for a in report.antibodies):
+                st.caption(
+                    "Antibodies are compared by the vendor's serologic name, not "
+                    "the molecular name. DP / DQA names have no WHO serology: "
+                    + md_safe("DP23 is compared with every donor DPB1*23 allele "
+                              "(first field).") )
             if unconverted:
                 st.warning(
                     "No serologic equivalent, so these cannot be compared to a "
@@ -1016,9 +993,7 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
         st.dataframe([
             {
                 "Donor antigen": h.donor_antigen,
-                "Antibody": "anti-" + next(
-                    (f"{name} ({allele})" for name, allele in bead_names().items()
-                     if allele == h.matched_specificity), h.matched_specificity),
+                "Antibody": "anti-" + vendor_name(h.matched_specificity),
                 "MFI": h.mfi,
                 "Match": h.match_level,
             }
@@ -1033,6 +1008,43 @@ if st.button("Run virtual crossmatch", type="primary", width="stretch"):
     for note in result.serology_notes:
         st.info(md_safe(note))
     st.caption(f"Serology source: {result.serology_source}")
+
+    # --- typing -> serology -> antibody list -----------------------------
+    st.markdown("#### Donor typing → serology → antibody list")
+    trace = trace_typing(donor, recipient, mfi_cutoff)
+    st.dataframe([{
+        "Donor typing": t.entry,
+        "Read as": t.resolved_as,
+        "Serology": t.serology or "—",
+        "Broad": t.broad or "",
+        "Antibodies (MFI)": ", ".join(t.antibodies) or "—",
+        "Status": "⚠ " + t.status if t.outside else t.status,
+    } for t in trace], width="stretch", hide_index=True)
+    outside = [t for t in trace if t.outside]
+    if outside:
+        st.markdown(f"**{len(outside)} typing entries left the G code → serology "
+                    "path** — reason and the comparisons still possible:")
+        for t in outside:
+            leads = [p for p in t.paths if p.antibodies]
+            with st.expander(f"{t.entry} — {t.reason}"
+                             + (" · possible DSA" if leads else ""),
+                             expanded=bool(leads)):
+                if t.paths:
+                    st.dataframe([{
+                        "Path": p.route,
+                        "Looked up": p.via,
+                        "Serology": p.antigen or "—",
+                        "Antibodies (MFI)": ", ".join(p.antibodies) or "none",
+                    } for p in t.paths], width="stretch", hide_index=True)
+                else:
+                    st.caption("No other comparison path.")
+                if leads:
+                    st.warning("A path reaches an antibody above the cutoff. This "
+                               "is a lead to review, not a call: the entry stays "
+                               "indeterminate in the crossmatch.")
+    st.caption("Antibodies are compared by the vendor's serologic names: the "
+               "bead panel is defined in them and deceased donors are reported "
+               "in serology. Molecular names are shown, not compared.")
 
     # --- eplet mismatch (HLAMatchmaker principle) -------------------------
     st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker-style)")
