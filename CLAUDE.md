@@ -74,8 +74,32 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   made only of wells. Allele-shaped columns outrank serologic ones.
 - Unreadable rows go to `skipped` with a reason. A silently dropped antibody
   turns a positive crossmatch negative, so nothing may vanish quietly.
-- Never extract patient identifiers (name/MRN/DOB), and never write uploads to
-  disk — `app.py` parses in memory only.
+- Patient identifiers (name, sample ID, MRN/donor ID, DOB) are TYPED by the
+  user, only to pick/confirm the right report in a multi-patient file.
+  `identifiers_found` only SEARCHES a page for them and returns found/not
+  found. Never read identifiers out of a file, never store, log, display or
+  export them, and never write uploads to disk — `app.py` works in memory only.
+- A file whose text lacks the typed identifiers needs an explicit user
+  confirmation before its typing is used; several reports with no
+  identifiers means the user picks one. Never guess silently.
+
+## Typing reports (`read_typing_pdf`, `parse_typing_report`)
+- Tried in order: LAB TABLE (locus-header grid, cells "*02:01:01 (A2)"; only
+  the "*" allele is taken, the lab's bracketed serology is recomputed), then
+  UNET donor summary (label/value pairs: class I/II serologic, DQA1/DPA1/DPB1
+  molecular without "*", or 2-field everywhere), then a plain allele scan.
+- Lab columns are matched by x POSITION, not cell index: a text-only PDF
+  drops empty cells (empty DRB3) and would shift every later locus.
+- Lab cells must be a single "*" allele, so the interpretation prose under
+  the table ("DPB1*02:01:02 + ...") is never read as typing. UNet lines must
+  be made only of label/value pairs, so narrative text is ignored.
+- UNet DR51/52/53 map to DRB5/DRB3/DRB4; "N-Negative" adds nothing.
+- Serologic entries ("B38", "Cw12", "DR52") are valid typings everywhere:
+  `allele_to_serology` passes them through with their broad.
+- Typing comparison compares molecular typings at the LOWER resolution of the
+  two (max 2 fields), so 1-field DQA1*05 matches DQA1*05:01:01.
+- Tests use synthetic PDFs generated in `tests/test_typing_reports.py`.
+  Never add a real report as a fixture.
 
 ## Luminex raw data (`parse_xponent_csv`, `normalize_well`)
 - An xPONENT export has bead REGIONS, not HLA. The lot-specific bead map
