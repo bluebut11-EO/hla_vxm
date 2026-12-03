@@ -29,6 +29,14 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   broad parent is in the UA set (a broad-reactive antibody covers its splits).
   A split-specific antibody does NOT flag a sibling split.
 - Unmapped alleles are surfaced as indeterminate, never silently dropped.
+- DQA1 / DPA1 / DPB1 (`ALLELE_LEVEL_GENES`) have no serologic antigens, so
+  their antibodies are compared ALLELE to allele (`alleles_match`): equal at
+  the lower resolution of the two, max 2 fields. A 1-field donor typing
+  (UNet "DQA1*05") cannot rule an antibody out, so it counts as a match.
+- `antibody_targets` turns one specificity into crossmatch targets: antigens
+  for class I / DRB / DQB1 (alleles converted), alleles for DQA1/DPA1/DPB1.
+  A heterodimer bead ("DQA1*05:01/DQB1*02:01") counts BOTH chains, because
+  the bead alone cannot say which chain the antibody sees (may over-call).
 - Eplet mismatch (HLAMatchmaker principle, `eplet_mismatch`): a donor eplet is a
   mismatch only if it is absent from ALL of the recipient's own alleles of the
   same HLA class (intra- and inter-locus). Reported per locus beside the classic
@@ -46,7 +54,7 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   `update=True`.
 - hla-sero statuses: mapped -> used; assumed -> used + note; null -> no
   antigen + note; ambiguous / not-found / anything else -> indeterminate.
-  DQA1/DPA1/DPB1 stay indeterminate (no classical serology).
+  DQA1/DPA1/DPB1 have no classical serology (see allele-level antibodies).
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)

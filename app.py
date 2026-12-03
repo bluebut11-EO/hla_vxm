@@ -31,6 +31,7 @@ from hla_vxm import (
     identifiers_found,
     allele_to_serology,
     serologic_entry,
+    alleles_match,
     TypingPage,
     TYPING_LOCI,
     sniff_rows,
@@ -297,10 +298,6 @@ def _antigen(entry: str) -> str | None:
     return allele_to_serology(entry).antigen
 
 
-def _fields(entry: str) -> list[str]:
-    return entry.partition("*")[2].rstrip("GPNLSCAQ").split(":")
-
-
 def same_typing(a: str, b: str, level: str) -> bool | None:
     """Do two typings at one locus match? None = cannot be compared.
 
@@ -314,8 +311,7 @@ def same_typing(a: str, b: str, level: str) -> bool | None:
         if sa and sb:
             return sa == sb
     if molecular:
-        n = min(len(_fields(a)), len(_fields(b)), 2)
-        return _fields(a)[:n] == _fields(b)[:n]
+        return alleles_match(a, b)
     return None
 
 
@@ -762,7 +758,8 @@ if both:
                'lacks (GvH)</span>')
 st.markdown(f'<p class="hint">{legend} · compared at the '
             f'{"allele (2-field)" if compare_level == "allele" else "antigen"} level. '
-            'DQA1/DPA1/DPB1 have no serologic antigens.</p>', unsafe_allow_html=True)
+            'DQA1/DPA1/DPB1 have no serologic antigens; their antibodies are '
+            'compared allele to allele.</p>', unsafe_allow_html=True)
 
 # --- step 3: run ----------------------------------------------------------
 step("Step 3 — Result")
