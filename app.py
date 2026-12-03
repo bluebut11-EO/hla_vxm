@@ -11,11 +11,24 @@ like to see. Synthetic data only; no PHI.
 """
 
 import html
+import importlib
 import io
+import os
 
 import streamlit as st
 
-from hla_vxm import (
+import hla_vxm as _engine
+
+# After a git pull, Streamlit Cloud reruns this file but can keep the OLD
+# hla_vxm module in memory, so new names fail to import (ImportError) until
+# the app is rebooted. Reload the engine whenever its file has changed since
+# this process last loaded it. (Once per change; IMGT data reloads with it.)
+_engine_mtime = os.path.getmtime(_engine.__file__)
+if getattr(_engine, "_app_loaded_mtime", None) != _engine_mtime:
+    _engine = importlib.reload(_engine)
+    _engine._app_loaded_mtime = _engine_mtime
+
+from hla_vxm import (  # noqa: E402 — must follow the reload above
     Donor,
     Recipient,
     virtual_crossmatch,
