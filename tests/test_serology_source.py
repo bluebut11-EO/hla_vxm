@@ -78,7 +78,8 @@ def test_ambiguous_and_unknown_alleles_are_indeterminate(imgt):
     res = v.virtual_crossmatch(v.Donor("D", ["B*15", "A*77:01", "DPB1*04:01"]),
                                v.Recipient("R"))
     assert res.result == "NEGATIVE"
-    assert res.unmapped_alleles == ["B*15", "A*77:01", "DPB1*04:01"]
+    assert res.unmapped_alleles == ["B*15", "A*77:01"]
+    assert "DPB1*04:01" in res.donor_antigens     # DP is compared allele to allele
 
 
 def test_null_allele_is_noted_not_indeterminate(imgt):

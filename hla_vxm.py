@@ -357,7 +357,7 @@ class CrossmatchHit:
     donor_antigen: str
     matched_specificity: str
     mfi: int
-    match_level: str          # "direct" or "broad/split"
+    match_level: str          # "direct", "broad/split" or "allele" (DQA1/DP)
 
 
 @dataclass
@@ -446,14 +446,73 @@ def alleles_to_antigens(alleles: list[str]) -> tuple[list[str], list[str]]:
     return antigens, unmapped
 
 
+# Genes with no classical serologic antigen. Antibodies to them are named by
+# allele on SAB beads, so the crossmatch compares them ALLELE to allele.
+ALLELE_LEVEL_GENES = ("DQA1", "DPA1", "DPB1")
+
+
+def _allele_fields(allele: str) -> list[str]:
+    return allele.partition("*")[2].rstrip("GPNLSCAQ").split(":")
+
+
+def alleles_match(a: str, b: str) -> bool:
+    """Same gene and equal at the LOWER resolution of the two (max 2 fields).
+
+    'DQA1*05' matches 'DQA1*05:01:01' — a 1-field typing cannot rule the
+    antibody out, so it counts as a match (the safe side for a crossmatch).
+    """
+    a, b = normalize_allele(a), normalize_allele(b)
+    if a.partition("*")[0] != b.partition("*")[0]:
+        return False
+    fa, fb = _allele_fields(a), _allele_fields(b)
+    n = min(len(fa), len(fb), 2)
+    return fa[:n] == fb[:n]
+
+
+def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
+    """One antibody specificity -> (crossmatch targets, parts not understood).
+
+    Serologic names and class I / DRB / DQB1 alleles become antigens (B*07:02
+    -> B7). DQA1 / DPA1 / DPB1 alleles stay alleles. A heterodimer bead
+    ("DQA1*05:01/DQB1*02:01") is split into BOTH chains: the bead alone cannot
+    say which chain the antibody sees, so each one counts (may over-call).
+    """
+    targets: list[str] = []
+    unconverted: list[str] = []
+    gene = ""
+    for part in re.split(r"[\s,/+]+", specificity.strip()):
+        if not part:
+            continue
+        if "*" not in part and gene and re.fullmatch(r"\d{2,4}(?::\d{2,3})*[A-Z]?", part):
+            part = f"{gene}*{part}"                   # "DPB1*04:01/04:02"
+        if "*" in part:
+            gene = normalize_allele(part).partition("*")[0]
+        if gene in ALLELE_LEVEL_GENES and "*" in part:
+            target = normalize_allele(part)
+        else:
+            target = to_serologic(part)
+        if target is None:
+            unconverted.append(part)
+        elif target not in targets:
+            targets.append(target)
+    return targets, unconverted
+
+
 def unacceptable_antigens(recipient: Recipient,
                           mfi_cutoff: int = DEFAULT_MFI_CUTOFF) -> dict[str, int]:
-    """Antigens with antibody MFI at or above the cutoff -> {antigen: mfi}."""
+    """Specificities with antibody MFI at or above the cutoff -> {target: mfi}.
+
+    Targets are serologic antigens, or alleles for DQA1/DPA1/DPB1. An allele
+    typed as an antibody (B*07:02) is converted; one that cannot be read is
+    kept under its own name so it still shows in the UA list.
+    """
     ua: dict[str, int] = {}
     for ab in recipient.antibodies:
         if ab.mfi >= mfi_cutoff:
-            # keep the strongest MFI if a specificity appears more than once
-            ua[ab.specificity] = max(ua.get(ab.specificity, 0), ab.mfi)
+            targets, unconverted = antibody_targets(ab.specificity)
+            # keep the strongest MFI if a target appears more than once
+            for target in targets + unconverted:
+                ua[target] = max(ua.get(target, 0), ab.mfi)
     return ua
 
 
@@ -471,8 +530,13 @@ def virtual_crossmatch(donor: Donor,
     broad_of: dict[str, str | None] = {}
     unmapped: list[str] = []
     notes: list[str] = []
+    allele_level: list[str] = []
     for raw in donor.alleles:
         call = allele_to_serology(raw)
+        if call.antigen is None and call.allele.partition("*")[0] in ALLELE_LEVEL_GENES:
+            if call.allele not in allele_level:
+                allele_level.append(call.allele)      # compared allele to allele
+            continue
         if call.antigen is None and call.status != "null":
             unmapped.append(call.allele)
             continue
@@ -491,6 +555,10 @@ def virtual_crossmatch(donor: Donor,
         broad = broad_of[antigen]
         if broad and broad in ua:
             hits.append(CrossmatchHit(antigen, broad, ua[broad], "broad/split"))
+    for allele in allele_level:
+        for target, mfi in ua.items():
+            if "*" in target and alleles_match(allele, target):
+                hits.append(CrossmatchHit(allele, target, mfi, "allele"))
 
     result = "POSITIVE" if hits else "NEGATIVE"
     return CrossmatchResult(
@@ -498,7 +566,7 @@ def virtual_crossmatch(donor: Donor,
         recipient_id=recipient.record_id,
         result=result,
         hits=hits,
-        donor_antigens=donor_antigens,
+        donor_antigens=donor_antigens + allele_level,
         unmapped_alleles=unmapped,
         serology_notes=notes,
         serology_source=serology_source(),
@@ -979,7 +1047,9 @@ _ALLELE_PAT = r"(?:A|B|C|DRB[1345]|DQA1|DQB1|DPA1|DPB1)\*\d{2,4}(?::\d{2,3})+[A-
 _ANTIGEN_PAT = r"(?:Cw|DRB[345]|DR|DQA|DQ|DPB|DPA|DP|A|B|C)\d{1,3}"
 ALLELE_RE = re.compile(_ALLELE_PAT, re.IGNORECASE)
 # A cell that is *entirely* one specificity (optionally "HLA-" prefixed).
-SPEC_CELL_RE = re.compile(rf"^(?:HLA-)?(?:{_ALLELE_PAT}|{_ANTIGEN_PAT})$", re.IGNORECASE)
+_ONE_SPEC = rf"(?:HLA-)?(?:{_ALLELE_PAT}|{_ANTIGEN_PAT})"
+# One specificity, or a DQ/DP heterodimer bead: "DQA1*05:01/DQB1*02:01".
+SPEC_CELL_RE = re.compile(rf"^{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?$", re.IGNORECASE)
 # A 96-well plate position. Collides with serologic names (A1, B12), so a
 # column made only of these is a well column, not a specificity column.
 WELL_RE = re.compile(r"[A-H](?:[1-9]|1[0-2])", re.IGNORECASE)
@@ -1235,16 +1305,18 @@ def to_serologic(specificity: str) -> str | None:
 
 def antibodies_for_crossmatch(
         imported: "AntibodyImport") -> tuple[list[AntibodyResult], list[str]]:
-    """Imported rows -> (serologic antibodies, specificities left unconverted)."""
+    """Imported rows -> (crossmatch antibodies, specificities left unconverted).
+
+    Antibodies are serologic antigens, or alleles for DQA1/DPA1/DPB1.
+    """
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        serologic = to_serologic(item.specificity)
-        if serologic is None:
-            if item.specificity not in unconverted:
-                unconverted.append(item.specificity)
-            continue
-        strongest[serologic] = max(strongest.get(serologic, 0), item.mfi)
+        targets, failed = antibody_targets(item.specificity)
+        if failed and item.specificity not in unconverted:
+            unconverted.append(item.specificity)
+        for target in targets:
+            strongest[target] = max(strongest.get(target, 0), item.mfi)
     antibodies = [AntibodyResult(name, mfi) for name, mfi
                   in sorted(strongest.items(), key=lambda kv: -kv[1])]
     return antibodies, unconverted
@@ -1841,12 +1913,11 @@ def beads_to_antibodies(results: list[BeadResult],
         if number is None or number < cutoff:
             continue
 
-        name = to_serologic(bead.specificity)
-        if name is None:
-            if bead.specificity not in call.unconverted:
-                call.unconverted.append(bead.specificity)
-            continue
-        strongest[name] = max(strongest.get(name, 0), int(round(number)))
+        targets, failed = antibody_targets(bead.specificity)
+        if failed and bead.specificity not in call.unconverted:
+            call.unconverted.append(bead.specificity)
+        for name in targets:
+            strongest[name] = max(strongest.get(name, 0), int(round(number)))
 
     call.antibodies = [AntibodyResult(name, mfi)
                        for name, mfi in sorted(strongest.items(),
