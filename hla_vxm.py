@@ -469,6 +469,27 @@ def alleles_match(a: str, b: str) -> bool:
     return fa[:n] == fb[:n]
 
 
+# LIS shorthand for the allele-level genes: "DP23" means DPB1*23 (the bead is
+# DPB1*23:01), "DQA5" means DQA1*05. Read at 1 field, so it matches every
+# DPB1*23:xx — the safe side until the LIS reports the molecular name.
+_ALLELE_SHORTHAND_RE = re.compile(r"^(?:HLA-)?(DPB|DP|DQA|DPA)(\d{1,3})$", re.IGNORECASE)
+_SHORTHAND_GENES = {"DP": "DPB1", "DPB": "DPB1", "DQA": "DQA1", "DPA": "DPA1"}
+
+
+def allele_level_shorthand(specificity: str) -> str | None:
+    """'DP23' -> 'DPB1*23', 'DQA5' -> 'DQA1*05'; anything else -> None."""
+    m = _ALLELE_SHORTHAND_RE.match(specificity.strip())
+    if not m:
+        return None
+    return f"{_SHORTHAND_GENES[m.group(1).upper()]}*{int(m.group(2)):02d}"
+
+
+def two_field(allele: str) -> str:
+    """'B*52:01:01' -> 'B*52:01'; shorter names are returned as they are."""
+    gene, _, fields = normalize_allele(allele).partition("*")
+    return f"{gene}*{':'.join(fields.split(':')[:2])}" if fields else gene
+
+
 def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
     """One antibody specificity -> (crossmatch targets, parts not understood).
 
@@ -489,6 +510,8 @@ def antibody_targets(specificity: str) -> tuple[list[str], list[str]]:
             gene = normalize_allele(part).partition("*")[0]
         if gene in ALLELE_LEVEL_GENES and "*" in part:
             target = normalize_allele(part)
+        elif allele_level_shorthand(part):
+            target = allele_level_shorthand(part)
         else:
             target = to_serologic(part)
         if target is None:
@@ -1035,7 +1058,7 @@ def load_antibodies_from_csv(text: str) -> list[AntibodyResult]:
 # patient name / MRN / DOB, and this module has no reason to touch them.
 
 SPECIFICITY_HEADERS = (
-    "specificity", "specificities", "antigen", "antigens", "bead",
+    "specificity", "specificities", "antigen", "antigens", "antibody", "bead",
     "bead specificity", "allele", "hla", "target", "reactivity",
 )
 MFI_HEADERS = (
@@ -1044,12 +1067,39 @@ MFI_HEADERS = (
 )
 
 _ALLELE_PAT = r"(?:A|B|C|DRB[1345]|DQA1|DQB1|DPA1|DPB1)\*\d{2,4}(?::\d{2,3})+[A-Z]?"
+# A column that gives the molecular name beside the serologic one.
+MOLECULAR_HEADERS = ("molecular", "molecular name", "allele name")
 _ANTIGEN_PAT = r"(?:Cw|DRB[345]|DR|DQA|DQ|DPB|DPA|DP|A|B|C)\d{1,3}"
 ALLELE_RE = re.compile(_ALLELE_PAT, re.IGNORECASE)
 # A cell that is *entirely* one specificity (optionally "HLA-" prefixed).
 _ONE_SPEC = rf"(?:HLA-)?(?:{_ALLELE_PAT}|{_ANTIGEN_PAT})"
 # One specificity, or a DQ/DP heterodimer bead: "DQA1*05:01/DQB1*02:01".
-SPEC_CELL_RE = re.compile(rf"^{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?$", re.IGNORECASE)
+_SPEC_OR_DIMER = rf"{_ONE_SPEC}(?:\s*[/,+]\s*{_ONE_SPEC})?"
+# Serology with its molecular name, either way round: "B52 (B*52:01)" or
+# "B*52:01 (B52)".
+_SERO = rf"(?:HLA-)?({_ANTIGEN_PAT})"
+_MOL = rf"(?:HLA-)?({_ALLELE_PAT})"
+_SERO_FIRST_RE = re.compile(rf"^{_SERO}\s*[(\[]?\s*{_MOL}\s*[)\]]?$", re.IGNORECASE)
+_MOL_FIRST_RE = re.compile(rf"^{_MOL}\s*[(\[]?\s*{_SERO}\s*[)\]]?$", re.IGNORECASE)
+SPEC_CELL_RE = re.compile(
+    rf"^(?:{_SPEC_OR_DIMER}"
+    rf"|(?:HLA-)?{_ANTIGEN_PAT}\s*[(\[]?\s*(?:HLA-)?{_ALLELE_PAT}\s*[)\]]?"
+    rf"|(?:HLA-)?{_ALLELE_PAT}\s*[(\[]?\s*(?:HLA-)?{_ANTIGEN_PAT}\s*[)\]]?)$",
+    re.IGNORECASE)
+
+
+def split_serology_allele(cell: str) -> tuple[str, str] | None:
+    """'B52 (B*52:01:01)' or 'B*52:01 (B52)' -> ('B52', 'B*52:01'); else None."""
+    text = cell.strip()
+    m = _SERO_FIRST_RE.match(text)
+    if m:
+        return normalize_specificity(m.group(1)), two_field(m.group(2))
+    m = _MOL_FIRST_RE.match(text)
+    if m:
+        return normalize_specificity(m.group(2)), two_field(m.group(1))
+    return None
+
+
 # A 96-well plate position. Collides with serologic names (A1, B12), so a
 # column made only of these is a well column, not a specificity column.
 WELL_RE = re.compile(r"[A-H](?:[1-9]|1[0-2])", re.IGNORECASE)
@@ -1060,6 +1110,14 @@ class ImportedAntibody:
     specificity: str
     mfi: int
     source_row: int           # 1-based row number in the uploaded file
+    molecular: str = ""       # 2-field allele when the report gives one
+
+    @property
+    def label(self) -> str:
+        """'B52 (B*52:01)' when the molecular name is known, else 'B52'."""
+        if self.molecular and self.molecular != self.specificity:
+            return f"{self.specificity} ({self.molecular})"
+        return self.specificity
 
 
 @dataclass
@@ -1173,6 +1231,74 @@ def _header_index(cells: list[str], synonyms: tuple[str, ...]) -> int | None:
     return None
 
 
+def _matches(cell: str, synonyms: tuple[str, ...]) -> bool:
+    return any(synonym in cell for synonym in synonyms)
+
+
+def _header_pairs(cells: list[str]) -> list[tuple[int, int, int | None]]:
+    """(specificity, MFI, molecular-or-None) column groups in a header row.
+
+    One group for a plain export. An LIS report can print Class I and Class II
+    side by side ("Antibody Class I | MFI Class I | Antibody Class II | MFI
+    Class II"); reading only the first pair would drop every class II antibody
+    without a trace, so each MFI column gets the specificity column before it.
+    Several groups are used only when EVERY MFI column has one — a "Raw MFI |
+    Normalized MFI" export is still one specificity and one MFI.
+    """
+    mfi_cols = [i for i, c in enumerate(cells)
+                if c and _matches(c, MFI_HEADERS) and not _matches(c, SPECIFICITY_HEADERS)]
+    groups: list[tuple[int, int, int | None]] = []
+    start = 0
+    for mfi_col in mfi_cols:
+        segment = [c if not _matches(c, MOLECULAR_HEADERS) else ""
+                   for c in cells[start:mfi_col]]
+        spec = _header_index(segment, SPECIFICITY_HEADERS)
+        if spec is None:
+            groups = []
+            break
+        molecular = next((start + i for i, c in enumerate(cells[start:mfi_col])
+                          if c and _matches(c, MOLECULAR_HEADERS)), None)
+        groups.append((start + spec, mfi_col, molecular))
+        start = mfi_col + 1
+    if len(groups) >= 2:
+        return groups
+    spec_col = _header_index(cells, SPECIFICITY_HEADERS)
+    mfi_col = _header_index(cells, MFI_HEADERS)
+    if spec_col is None or mfi_col is None or spec_col == mfi_col:
+        return []
+    molecular = next((i for i, c in enumerate(cells)
+                      if c and i not in (spec_col, mfi_col)
+                      and _matches(c, MOLECULAR_HEADERS)), None)
+    return [(spec_col, mfi_col, molecular)]
+
+
+def align_rows_to_header(rows: list[list[tuple[float, str]]]) -> list[list[str]]:
+    """Positioned PDF cells -> rows whose cells sit under the right header.
+
+    A text-only PDF has no empty cells, and two tables printed side by side
+    may not share a baseline, so a row's 1st cell can belong to column 3.
+    Under a recognised header row each cell goes to the header column whose
+    centre is nearest; rows before any header are returned as they are.
+    """
+    out: list[list[str]] = []
+    header_x: list[float] | None = None
+    for row in rows:
+        cells = [text for _, text in row]
+        if _header_pairs([c.strip().lower() for c in cells]):
+            header_x = [x for x, _ in row]
+            out.append(cells)
+            continue
+        if header_x is None:
+            out.append(cells)
+            continue
+        aligned = [""] * len(header_x)
+        for x, text in row:
+            col = min(range(len(header_x)), key=lambda i: abs(header_x[i] - x))
+            aligned[col] = f"{aligned[col]} {text}".strip()
+        out.append(aligned)
+    return out
+
+
 def parse_antibody_table(rows: list[list[str]],
                          mfi_cutoff: int | None = None) -> AntibodyImport:
     """Pull (specificity, MFI) pairs out of a Luminex/LIS table.
@@ -1183,11 +1309,18 @@ def parse_antibody_table(rows: list[list[str]],
     """
     report = AntibodyImport()
 
-    def consider(spec_text: str, mfi_text: str, line: int, raw: str) -> None:
+    def consider(spec_text: str, mfi_text: str, line: int, raw: str,
+                 molecular_text: str = "") -> None:
         spec = re.sub(r"^HLA-", "", spec_text.strip(), flags=re.IGNORECASE)
         mfi = parse_mfi(mfi_text)
         if not spec:
             return
+        molecular = ""
+        both = split_serology_allele(spec)
+        if both:
+            spec, molecular = both
+        elif ALLELE_RE.fullmatch(molecular_text.strip()):
+            molecular = two_field(molecular_text)
         if mfi is None:
             report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
@@ -1195,44 +1328,50 @@ def parse_antibody_table(rows: list[list[str]],
             report.skipped.append(SkippedRow(line, raw, f"Below cutoff (MFI {mfi})"))
             return
         report.antibodies.append(
-            ImportedAntibody(normalize_specificity(spec), mfi, line))
+            ImportedAntibody(normalize_specificity(spec), mfi, line, molecular))
 
     # --- pass 1: header row ------------------------------------------------
-    for index, row in enumerate(rows[:40]):
+    # An LIS report puts the table under a page of preamble, so look further
+    # down than a plain export would need.
+    for index, row in enumerate(rows[:200]):
         cells = [_cell(c).lower() for c in row]
         if not any(cells):
             continue
-        spec_col = _header_index(cells, SPECIFICITY_HEADERS)
-        mfi_col = _header_index(cells, MFI_HEADERS)
-        if spec_col is None or mfi_col is None or spec_col == mfi_col:
+        groups = _header_pairs(cells)
+        if not groups:
             continue
 
         data = rows[index + 1:]
         # A header can still be read wrong (a "Bead" column of numbers looks
-        # like a column of anything). Confirm the column actually holds
-        # specificities before trusting it; otherwise fall through to the scan.
-        sample = [_cell(r[spec_col]) for r in data[:12] if spec_col < len(r)]
+        # like a column of anything). Confirm the columns actually hold
+        # specificities before trusting them; otherwise fall through to the scan.
+        sample = [_cell(r[g[0]]) for r in data[:12] for g in groups if g[0] < len(r)]
         sample = [c for c in sample if c]
         if sample and not any(SPEC_CELL_RE.match(c) for c in sample):
-            break
+            continue                          # a prose line, not the header
 
         report.method = "header"
-        report.columns = (_cell(row[spec_col]), _cell(row[mfi_col]))
+        report.columns = (" + ".join(_cell(row[g[0]]) for g in groups),
+                          " + ".join(_cell(row[g[1]]) for g in groups))
+
+        def at(cells: list[str], col: int | None) -> str:
+            return cells[col] if col is not None and col < len(cells) else ""
+
         for offset, data_row in enumerate(data, start=index + 2):
             cells = [_cell(c) for c in data_row]
             if not any(cells):
                 continue
             raw = " | ".join(c for c in cells if c)
-            spec = cells[spec_col] if spec_col < len(cells) else ""
-            mfi = cells[mfi_col] if mfi_col < len(cells) else ""
-            if not spec or not SPEC_CELL_RE.match(spec):
-                # Prose around the table (titles, "Reviewed by: ...") is not a
-                # failed row; only flag it when it carries a number we ignored.
-                if parse_mfi(mfi) is not None:
-                    report.skipped.append(
-                        SkippedRow(offset, raw, f"Not a specificity: {spec!r}"))
-                continue
-            consider(spec, mfi, offset, raw)
+            for spec_col, mfi_col, mol_col in groups:
+                spec, mfi = at(cells, spec_col), at(cells, mfi_col)
+                if not spec or not SPEC_CELL_RE.match(spec):
+                    # Prose around the table (titles, "Reviewed by: ...") is not
+                    # a failed row; only flag it when it carries a number we ignored.
+                    if parse_mfi(mfi) is not None:
+                        report.skipped.append(
+                            SkippedRow(offset, raw, f"Not a specificity: {spec!r}"))
+                    continue
+                consider(spec, mfi, offset, raw, at(cells, mol_col))
         return report
 
     # --- pass 2: scan, deciding the columns once for the whole file --------
@@ -1312,7 +1451,11 @@ def antibodies_for_crossmatch(
     strongest: dict[str, int] = {}
     unconverted: list[str] = []
     for item in imported.antibodies:
-        targets, failed = antibody_targets(item.specificity)
+        if item.molecular and allele_gene(item.molecular) in ALLELE_LEVEL_GENES:
+            # "DP23 (DPB1*23:01)": the allele is the exact target.
+            targets, failed = [item.molecular], []
+        else:
+            targets, failed = antibody_targets(item.specificity)
         if failed and item.specificity not in unconverted:
             unconverted.append(item.specificity)
         for target in targets:

@@ -95,6 +95,20 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   before its typing is used; several reports with nothing typed means the
   user picks one. Never guess silently.
 
+## LIS antibody reports (`align_rows_to_header`, `_header_pairs`)
+- An LIS final report prints Class I and Class II lists SIDE BY SIDE
+  ("Antibody Class I | MFI Class I | Antibody Class II | MFI Class II").
+  Every MFI column gets the specificity column before it; reading one pair
+  only would drop a whole class silently. "Raw MFI | Normalized MFI" with one
+  specificity column stays a single pair.
+- PDF cells are placed under the nearest header column by x position: the
+  two lists need not share a baseline.
+- A molecular name (same cell "B52 (B*52:01:01)", either order, or a
+  "Molecular" column) is kept at 2 fields and shown as "B52 (B*52:01)".
+  Class I/DR/DQ still crossmatch on the serology; DQA1/DPA1/DPB1 use the allele.
+- LIS shorthand "DP23" / "DQA5" (`allele_level_shorthand`) is read as
+  DPB1*23 / DQA1*05 at 1 field until a molecular name is given (may over-call).
+
 ## Typing reports (`read_typing_pdf`, `parse_typing_report`)
 - Tried in order: LAB TABLE (locus-header grid, cells "*02:01:01 (A2)"; only
   the "*" allele is taken, the lab's bracketed serology is recomputed), then

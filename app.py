@@ -37,6 +37,9 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     load_antibodies_from_csv,
     parse_antibody_table,
     antibodies_for_crossmatch,
+    align_rows_to_header,
+    cells_from_positions,
+    allele_level_shorthand,
     extract_alleles,
     read_typing_pdf,
     parse_typing_report,
@@ -49,7 +52,6 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     TypingPage,
     TYPING_LOCI,
     sniff_rows,
-    rows_from_positions,
     parse_xponent_csv,
     parse_bead_map,
     normalize_well,
@@ -256,7 +258,9 @@ def pdf_rows(data: bytes) -> list[list[str]]:
                 continue
             words = [(w["x0"], w["x1"], w["top"], w["text"])
                      for w in page.extract_words()]
-            rows.extend(rows_from_positions(words))
+            # Cells go under the header column they sit beneath, so Class I and
+            # Class II lists printed side by side both survive.
+            rows.extend(align_rows_to_header(cells_from_positions(words)))
 
     if not any(cell.strip() for row in rows for cell in row):
         raise ValueError(
@@ -626,7 +630,7 @@ with tab_ab:
             with left:
                 if report.antibodies:
                     st.dataframe(
-                        [{"Row": a.source_row, "Specificity": a.specificity,
+                        [{"Row": a.source_row, "Specificity": a.label,
                           "MFI": a.mfi} for a in report.antibodies],
                         width="stretch", hide_index=True, height=260)
             with right:
@@ -636,6 +640,14 @@ with tab_ab:
                         [{"Antigen": a.specificity, "MFI": a.mfi} for a in converted],
                         width="stretch", hide_index=True, height=260)
 
+            shorthand = [a.specificity for a in report.antibodies
+                         if not a.molecular and allele_level_shorthand(a.specificity)]
+            if shorthand:
+                st.info(
+                    "No molecular name for **" + ", ".join(shorthand) + "**, so "
+                    "each is read at 1 field (DP23 → DPB1\\*23) and matches every "
+                    "donor DPB1\\*23:xx. This can over-call, never under-call; "
+                    "it resolves once the report gives the molecular name.")
             if unconverted:
                 st.warning(
                     "No serologic equivalent, so these cannot be compared to a "
