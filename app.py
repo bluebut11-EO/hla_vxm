@@ -11,11 +11,24 @@ like to see. Synthetic data only; no PHI.
 """
 
 import html
+import importlib
 import io
+import os
 
 import streamlit as st
 
-from hla_vxm import (
+import hla_vxm as _engine
+
+# After a git pull, Streamlit Cloud reruns this file but can keep the OLD
+# hla_vxm module in memory, so new names fail to import (ImportError) until
+# the app is rebooted. Reload the engine whenever its file has changed since
+# this process last loaded it. (Once per change; IMGT data reloads with it.)
+_engine_mtime = os.path.getmtime(_engine.__file__)
+if getattr(_engine, "_app_loaded_mtime", None) != _engine_mtime:
+    _engine = importlib.reload(_engine)
+    _engine._app_loaded_mtime = _engine_mtime
+
+from hla_vxm import (  # noqa: E402 — must follow the reload above
     Donor,
     Recipient,
     virtual_crossmatch,
@@ -29,6 +42,7 @@ from hla_vxm import (
     parse_typing_report,
     group_typing,
     identifiers_found,
+    identity_confirmed,
     allele_to_serology,
     serologic_entry,
     alleles_match,
@@ -386,20 +400,40 @@ for key, default in (("donor_text", DEFAULT_DONOR),
 # --- step 1: load ---------------------------------------------------------
 step("Step 1 — Identify the patients and load their files")
 
-ID_FIELDS = (("name", "Name"), ("sample_id", "Sample / accession ID"),
-             ("mrn", "MRN / Donor ID"), ("dob", "DOB (MM/DD/YYYY)"))
+ID_FIELDS = (("name", "Name (first and last)"), ("sample_id", "Sample / accession ID"),
+             ("mrn", "MRN"), ("dob", "DOB (MM/DD/YYYY)"))
+UNOS_FIELD = ("unos_id", "UNOS donor ID")
+ALL_ID_KEYS = [key for key, _ in ID_FIELDS] + [UNOS_FIELD[0]]
+
+
+def deceased_donor() -> bool:
+    return st.session_state.get("donor_kind", "deceased") == "deceased"
 
 
 def identifier_inputs(role: str, slug: str) -> None:
     st.markdown(f"#### {role}")
+    if slug == "donor":
+        st.radio("Donor type", ["deceased", "living"], key="donor_kind",
+                 horizontal=True, format_func=str.capitalize)
+        if deceased_donor():
+            st.text_input(UNOS_FIELD[1], key=f"id_{slug}_{UNOS_FIELD[0]}",
+                          autocomplete="off")
+            st.caption("The UNOS donor ID alone identifies a deceased donor.")
+            return
     left, right = st.columns(2)
     for i, (key, label) in enumerate(ID_FIELDS):
         (left if i % 2 == 0 else right).text_input(
             label, key=f"id_{slug}_{key}", autocomplete="off")
+    st.caption("Two must match the report; first + last name count as one.")
 
 
 def identifiers(slug: str) -> dict[str, str]:
-    return {key: st.session_state.get(f"id_{slug}_{key}", "") for key, _ in ID_FIELDS}
+    """The identifiers that apply to this party right now."""
+    if slug == "donor" and deceased_donor():
+        keys = [UNOS_FIELD[0]]
+    else:
+        keys = [key for key, _ in ID_FIELDS]
+    return {key: st.session_state.get(f"id_{slug}_{key}", "") for key in keys}
 
 
 with st.expander("🔒  Patient identifiers — used for matching only, never stored",
@@ -422,7 +456,7 @@ with st.expander("🔒  Patient identifiers — used for matching only, never st
         identifier_inputs("Donor", "donor")
     if st.button("Clear identifiers"):
         for slug in ("recipient", "donor"):
-            for key, _ in ID_FIELDS:
+            for key in ALL_ID_KEYS:
                 st.session_state[f"id_{slug}_{key}"] = ""
         st.rerun()
 
@@ -446,47 +480,57 @@ def pick_page(pages: list[TypingPage], ids: dict[str, str],
               slug: str) -> TypingPage | None:
     """Choose the report that belongs to the person whose identifiers were typed.
 
-    Never guesses silently: with several reports and no identifiers the user
-    picks one, and a file that does not contain the typed identifiers needs an
-    explicit confirmation before it is used.
+    Lab rule (identity_confirmed): a deceased donor is identified by the UNOS
+    ID alone; a patient or living donor needs two matching identifiers, the
+    name counting as one. Never guesses silently: with several reports and
+    nothing typed the user picks one, and a report that does not meet the
+    rule needs an explicit confirmation before it is used.
     """
     candidates = [p for p in pages if p.report.typing]
     if not candidates:
         return None
+    deceased = slug == "donor" and deceased_donor()
+    need = "the UNOS donor ID" if deceased else \
+        "two identifiers (first + last name count as one)"
     entered = {k: v for k, v in ids.items() if v.strip()}
-    labels = dict(ID_FIELDS)
+    labels = dict(ID_FIELDS + (UNOS_FIELD,))
 
     if not entered:
         if len(candidates) == 1:
-            st.info("Enter this person's identifiers above to confirm the file "
-                    "is theirs.")
+            st.info(f"Enter {need} above to confirm the file is this person's.")
             return candidates[0]
         st.warning(f"This file holds {len(candidates)} typing reports. Enter "
-                   "identifiers above to pick the right one, or choose a page.")
+                   f"{need} above to pick the right one, or choose a page.")
         page_no = st.selectbox("Report", [p.page for p in candidates],
                                format_func=lambda n: f"Page {n}",
                                key=f"{slug}_page")
         return next(p for p in candidates if p.page == page_no)
 
     scored = [(p, identifiers_found(p.text, entered)) for p in candidates]
-    full = [(p, f) for p, f in scored if all(f.values())]
-    if len(full) == 1:
-        page, found = full[0]
-        st.success(f"Page {page.page} matches: "
-                   + ", ".join(labels[k] for k in found))
-        return page
-    if len(full) > 1:
-        st.warning("More than one report matches these identifiers — choose one.")
-        page_no = st.selectbox("Report", [p.page for p, _ in full],
+    confirmed = [(p, f) for p, f in scored if identity_confirmed(f, deceased)]
+    if len(confirmed) > 1:
+        st.warning("More than one report meets the identification rule — choose one.")
+        page_no = st.selectbox("Report", [p.page for p, _ in confirmed],
                                format_func=lambda n: f"Page {n}",
                                key=f"{slug}_page")
-        return next(p for p, _ in full if p.page == page_no)
+        confirmed = [(p, f) for p, f in confirmed if p.page == page_no]
+    if confirmed:
+        page, found = confirmed[0]
+        matched = [labels[k] for k, ok in found.items() if ok]
+        st.success(f"Page {page.page} identified: " + ", ".join(matched) + " matched.")
+        missing = [labels[k] for k, ok in found.items() if not ok]
+        if missing:
+            st.warning("Entered but not found in this report: "
+                       + ", ".join(missing) + ". Check the entry.")
+        return page
 
     best, found = max(scored, key=lambda pf: sum(pf[1].values()))
-    missing = [labels[k] for k, ok in found.items() if not ok]
-    st.error("The identifiers you typed are not all in this file "
-             f"(not found: {', '.join(missing)}). It may be another patient's "
-             "report.")
+    matched = [labels[k] for k, ok in found.items() if ok]
+    if "name" in entered and len(entered["name"].split()) < 2:
+        st.warning("Enter both first and last name — one name alone does not count.")
+    st.error(f"Not identified: this file needs {need} to match, but "
+             + (f"only {', '.join(matched)} matched" if matched else "nothing matched")
+             + ". It may be another patient's report.")
     if st.checkbox("I have checked — this report belongs to this person",
                    key=f"{slug}_override"):
         if len(candidates) > 1:

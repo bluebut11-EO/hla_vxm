@@ -87,9 +87,13 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   `identifiers_found` only SEARCHES a page for them and returns found/not
   found. Never read identifiers out of a file, never store, log, display or
   export them, and never write uploads to disk — `app.py` works in memory only.
-- A file whose text lacks the typed identifiers needs an explicit user
-  confirmation before its typing is used; several reports with no
-  identifiers means the user picks one. Never guess silently.
+- Identification rule (`identity_confirmed`, set by the lab): a deceased
+  donor is identified by the UNOS donor ID alone; a patient or living donor
+  needs at least TWO matching identifiers, and first + last name together
+  count as one (a single name word never counts).
+- A report that does not meet the rule needs an explicit user confirmation
+  before its typing is used; several reports with nothing typed means the
+  user picks one. Never guess silently.
 
 ## Typing reports (`read_typing_pdf`, `parse_typing_report`)
 - Tried in order: LAB TABLE (locus-header grid, cells "*02:01:01 (A2)"; only
