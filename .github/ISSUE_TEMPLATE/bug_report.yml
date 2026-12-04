@@ -1,0 +1,42 @@
+name: Bug report
+description: Something gave a wrong result, an error, or could not read a file.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not attach real reports or patient data.** Reproduce the problem with made-up typings and antibodies, or describe the file's layout (column names, page structure) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in the app's sidebar and on every report ("Open HLA vXM 1.0.0").
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options: [Web app, Desktop app (Windows), Desktop app (macOS), Desktop app (Linux), From source]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Synthetic inputs that reproduce it are the most useful thing you can give.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error message (if any)
+      render: text
+  - type: checkboxes
+    id: nophi
+    attributes:
+      label: Confirmation
+      options:
+        - label: This report contains no patient data.
+          required: true

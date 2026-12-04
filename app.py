@@ -14,6 +14,7 @@ import html
 import importlib
 import io
 import os
+import re
 from dataclasses import dataclass
 
 import streamlit as st
@@ -259,6 +260,8 @@ with st.sidebar:
         st.caption("🖥 **Desktop app** — running on this computer only "
                    "(127.0.0.1). Patient files are not sent anywhere; the "
                    "network is used only for the reference downloads you ask for.")
+    st.caption(f"{_engine.SOFTWARE} · [source & downloads]"
+               "(https://github.com/bluebut11-EO/hla_vxm)")
     st.caption("Uploads are parsed in memory and never written to disk. "
                "Identifiers you type are used only to check that a file "
                "belongs to that person; nothing is read out of the file, "
@@ -435,9 +438,17 @@ for key, (_, default) in DEMO_INPUTS.items():
     st.session_state.setdefault(key, default)
 
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]()!<>#|~$])")
+
+
 def md_safe(text: str) -> str:
-    """Escape '*' so A*02:01 is not read as Markdown italics."""
-    return text.replace("*", "\\*")
+    """Escape Markdown and HTML control characters in file or typed text.
+
+    Not only '*' (A*02:01 would turn italic): a cell such as
+    "![](https://…)" in an uploaded file must stay text, or the browser
+    fetches an outside URL the moment the list is shown.
+    """
+    return _MD_SPECIAL.sub(r"\\\1", str(text))
 
 
 def apply_input(key: str, text: str) -> None:
@@ -1291,11 +1302,12 @@ def verdict_banner(verdict: str, hits: int) -> None:
 def crossmatch_section(a: Analysis) -> None:
     facts_left, facts_right = st.columns(2)
     facts_left.markdown('<p class="factline">Donor serologic type<br><b class="mono">'
-                        + (", ".join(a.result.donor_antigens) or "—")
+                        + (html.escape(", ".join(a.result.donor_antigens)) or "—")
                         + "</b></p>", unsafe_allow_html=True)
     facts_right.markdown('<p class="factline">Unacceptable antigens '
                          f'(MFI ≥ {mfi_cutoff})<br><b class="mono">'
-                         + (", ".join(vendor_name(u) for u in sorted(a.ua)) or "none")
+                         + (html.escape(", ".join(vendor_name(u) for u in sorted(a.ua)))
+                            or "none")
                          + "</b></p>", unsafe_allow_html=True)
     st.markdown("#### Donor-specific antibodies (DSA)")
     if a.result.hits:
@@ -1516,6 +1528,7 @@ with tab_results:
 
 def report_settings() -> list[tuple[str, str]]:
     rows = [
+        ("Software", _engine.SOFTWARE),
         ("Transplant type", "HSCT" if transplant == "hsct" else "Solid organ"),
         ("Donor relationship", relationship.capitalize()),
         ("Match grade" if transplant == "hsct" else "Loci compared", grade),
@@ -1648,7 +1661,8 @@ def typing_report_tab() -> None:
 
     report = build_typing_report(
         party, typed,
-        settings=[("Serology source", serology_source()),
+        settings=[("Software", _engine.SOFTWARE),
+                  ("Serology source", serology_source()),
                   ("NMDP code table", mac_table().label if mac_table() else "none loaded")]
         + ([("Donor type", "Deceased" if deceased_donor() else "Living")]
            if party == "Donor" else [])

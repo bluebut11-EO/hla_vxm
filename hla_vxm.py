@@ -47,7 +47,12 @@ import io
 import os
 import re
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+
+__version__ = "1.0.0"
+"""Printed on every report, so a result can be traced to the code that made it."""
+SOFTWARE = f"Open HLA vXM {__version__}"
 
 
 # ---------------------------------------------------------------------------
@@ -259,20 +264,25 @@ class ImgtSerology:
         return prefix + parent if parent else None
 
 
-_serology: BuiltinSerology | ImgtSerology = BuiltinSerology()
+# The active source is held PER CONTEXT, not in a module global: Streamlit
+# runs every browser session as a thread of one process, so a global would
+# let one user's uploaded WMDA files (or NMDP table) decide another user's
+# crossmatch. A new thread starts on the built-in table; each app run sets
+# its own source before computing anything.
+_SEROLOGY: ContextVar[BuiltinSerology | ImgtSerology] = ContextVar(
+    "hla_vxm_serology", default=BuiltinSerology())
 _imgt_loaded: dict[str, ImgtSerology] = {}      # folder or release -> backend
 
 
 def serology_source() -> str:
     """Human-readable name of the active serology source."""
-    return _serology.name
+    return _SEROLOGY.get().name
 
 
 def use_builtin_serology() -> str:
     """Switch back to the built-in illustrative table."""
-    global _serology
-    _serology = BuiltinSerology()
-    return _serology.name
+    _SEROLOGY.set(BuiltinSerology())
+    return _SEROLOGY.get().name
 
 
 def use_imgt_serology(release: str | None = None, *,
@@ -289,7 +299,6 @@ def use_imgt_serology(release: str | None = None, *,
     or no release is installed. The loaded release is cached, so calling this
     again (e.g. on every Streamlit rerun) is cheap.
     """
-    global _serology
     try:
         from hla_sero import imgt, wmda
     except ImportError as exc:
@@ -307,8 +316,8 @@ def use_imgt_serology(release: str | None = None, *,
                 f"no IPD-IMGT/HLA release available ({exc}). "
                 "Run: hla-sero update") from exc
         _imgt_loaded[key] = ImgtSerology(db)
-    _serology = _imgt_loaded[key]
-    return _serology.name
+    _SEROLOGY.set(_imgt_loaded[key])
+    return _SEROLOGY.get().name
 
 
 # The four IPD-IMGT/HLA WMDA files hla-sero reads (hla_sero.wmda.FILES).
@@ -346,7 +355,6 @@ def use_imgt_files(files: dict[str, bytes]) -> str:
     """
     import hashlib
     import tempfile
-    global _serology
     missing = [name for name in WMDA_FILES if name not in files]
     if missing:
         raise SerologyUnavailable("missing WMDA file(s): " + ", ".join(missing))
@@ -374,8 +382,8 @@ def use_imgt_files(files: dict[str, bytes]) -> str:
         backend = ImgtSerology(db)
         backend.name = f"IPD-IMGT/HLA {db.version} (uploaded WMDA files)"
         _imgt_loaded[key] = backend
-    _serology = _imgt_loaded[key]
-    return _serology.name
+    _SEROLOGY.set(_imgt_loaded[key])
+    return _SEROLOGY.get().name
 
 
 # A typing entry that is already serologic, as UNet reports class I/II
@@ -407,11 +415,11 @@ def allele_to_serology(allele: str) -> SerologyCall:
     if antigen is not None:
         prefix = _SEROLOGY_PREFIXES[_SEROLOGY_ENTRY_RE.match(allele.strip()).group(1).upper()]
         return SerologyCall(antigen, antigen,
-                            _serology.broad(prefix, antigen[len(prefix):]))
+                            _SEROLOGY.get().broad(prefix, antigen[len(prefix):]))
     name = normalize_allele(allele)
     if is_mac(name):
         return _mac_serology(name)
-    return _serology.call(name)
+    return _SEROLOGY.get().call(name)
 
 
 # ---------------------------------------------------------------------------
@@ -583,17 +591,17 @@ def expand_mac(entry: str, table: MacTable) -> list[str] | None:
     return [f"{gene}*{s}" if ":" in s else f"{gene}*{family}:{s}" for s in subtypes]
 
 
-_mac_table: MacTable | None = None
+_MAC_TABLE: ContextVar[MacTable | None] = ContextVar("hla_vxm_mac_table",
+                                                    default=None)  # per context, see _SEROLOGY
 
 
 def use_mac_table(table: MacTable | None) -> None:
     """Make NMDP codes readable everywhere (serology, trace, crossmatch)."""
-    global _mac_table
-    _mac_table = table if table and table.size else None
+    _MAC_TABLE.set(table if table and table.size else None)
 
 
 def mac_table() -> MacTable | None:
-    return _mac_table
+    return _MAC_TABLE.get()
 
 
 @dataclass
@@ -647,7 +655,7 @@ def allele_groups(allele: str) -> tuple[list[str], list[str]] | None:
     allele in no G group is its own G-level name (3 fields); a null allele
     has no P group (it is not expressed).
     """
-    db = getattr(_serology, "_db", None)
+    db = getattr(_SEROLOGY.get(), "_db", None)
     if db is None:
         return None
     name = normalize_allele(allele)
@@ -689,10 +697,10 @@ def typing_groups(entry: str) -> TypingGroups:
                             note="serologic typing: no allele, G or P level")
     name = normalize_allele(text)
     if is_mac(name):
-        alleles = expand_mac(name, _mac_table) if _mac_table else None
+        alleles = expand_mac(name, _MAC_TABLE.get()) if _MAC_TABLE.get() else None
         if alleles is None:
             return TypingGroups(text, "NMDP code", note=(
-                "unknown NMDP code — load a newer code table" if _mac_table
+                "unknown NMDP code — load a newer code table" if _MAC_TABLE.get()
                 else "load the NMDP code table to expand this code"))
         kind = f"NMDP code ({len(alleles)} alleles)"
     else:
@@ -710,7 +718,7 @@ def typing_groups(entry: str) -> TypingGroups:
         else:
             for target, values in ((found.g_groups, groups[0]), (found.p_groups, groups[1])):
                 target.extend(v for v in values if v not in target)
-        call = _serology.call(allele)
+        call = _SEROLOGY.get().call(allele)
         names = [call.antigen] if call.antigen else list(call.candidates)
         found.serology.extend(n for n in names if n and n not in found.serology)
     if not is_mac(name) and len(found.g_groups) > 1:
@@ -721,12 +729,12 @@ def typing_groups(entry: str) -> TypingGroups:
 
 def _mac_serology(name: str) -> SerologyCall:
     """Serology of an NMDP code: one antigen if every allele agrees."""
-    alleles = expand_mac(name, _mac_table) if _mac_table else None
+    alleles = expand_mac(name, _MAC_TABLE.get()) if _MAC_TABLE.get() else None
     if alleles is None:
         return SerologyCall(name, None, status="not-found",
-                            note="unknown NMDP code" if _mac_table
+                            note="unknown NMDP code" if _MAC_TABLE.get()
                             else "NMDP code; no code table loaded")
-    calls = [_serology.call(a) for a in alleles]
+    calls = [_SEROLOGY.get().call(a) for a in alleles]
     antigens = list(dict.fromkeys(c.antigen for c in calls if c.antigen))
     resolved = f"NMDP code ({len(alleles)} alleles)"
     unread = [c.allele for c in calls if not c.antigen]

@@ -22,6 +22,19 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - `requirements.txt` — dependencies (streamlit, openpyxl, pdfplumber,
   reportlab, hla-serologic-converter).
 - `desktop/` — the desktop app (see "Desktop app" below).
+- `docs/index.html` — the public project site (GitHub Pages, static, no
+  scripts). Feedback goes to GitHub issue forms (`.github/ISSUE_TEMPLATE/`),
+  which forbid patient data.
+- `README.md`, `CHANGELOG.md`, `CITATION.cff` — front page, versions, citation.
+
+## Versions
+- `__version__` in `hla_vxm.py` (SemVer). `SOFTWARE` ("Open HLA vXM x.y.z")
+  is printed in the sidebar and in the settings of EVERY report, so a result
+  traces to the code that made it. MAJOR = a change that can alter a call or
+  a report's meaning; MINOR = features; PATCH = fixes that change no call.
+- A release = bump `__version__`, CITATION.cff and CHANGELOG.md together,
+  merge, then tag `vX.Y.Z` on main: the Desktop app workflow attaches the
+  three builds to the GitHub release.
 
 ## App layout (`app.py`)
 - Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
@@ -85,6 +98,14 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   public reference files, not patient data; they sit in a temporary folder
   only while hla-sero reads them. Cached by content hash.
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
+- The active serology source and NMDP table are ContextVars, NOT module
+  globals: Streamlit sessions are threads of one process, and a global let
+  one user's uploaded files decide another user's crossmatch. The app sets
+  both on every run before computing.
+- Text from files or the user that reaches `unsafe_allow_html` goes through
+  `html.escape`, and into Markdown through `md_safe` (escapes all Markdown
+  control characters): a crafted WMDA/lot/eplet file could otherwise run
+  script on the app's origin or make the browser fetch an outside URL.
 
 ## Antibody eplet analysis (`eplet_antibody_analysis`)
 - Input: the FULL bead panel (negatives included; `ab_full` in the app),

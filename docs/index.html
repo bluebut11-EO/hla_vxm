@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open HLA Virtual Crossmatch</title>
+<meta name="description" content="An open, transparent HLA virtual crossmatch workflow: typing to serology to donor-specific antibodies, with PDF and XML reports. Web and desktop.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:wght@400;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE work — a professional community page for HLA laboratories
+   IDEA the lab's own virtual crossmatch worksheet: typing grid, antibody list, a verdict stamp
+   PICTURE a large worksheet: donor antigens meet the recipient's antibodies, DSA highlighted, POSITIVE stamped
+   COLOUR white ground, ink #14161a, deep teal #0b5d63 leads, crossmatch red #b3261e only for DSA
+   TYPE Libre Caslon Text for titles + Inter for text
+   LAYOUT laptop: title and actions left, worksheet right; phone: title, worksheet, actions */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0d1416);--ink:light-dark(#14161a,#e7ecec);--mute:light-dark(#5a6166,#9aa6a8);--teal:light-dark(#0b5d63,#5fc3c9);--tealbg:light-dark(#e8f1f1,#132326);--red:light-dark(#b3261e,#ff8a80);--redbg:light-dark(#fbeceb,#2a1615);--rule:light-dark(#d9dee0,#26343a);--panel:light-dark(#f7f9f9,#111c1f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2,h3{font-family:"Libre Caslon Text",Georgia,serif;font-weight:700;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(34px,4.6vw,52px)}
+h2{font-size:clamp(26px,3vw,34px);margin-bottom:.5rem}
+h3{font-size:19px;margin-bottom:.25rem}
+p{margin:.4rem 0}
+a{color:var(--teal)}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.lead{font-size:18px;color:var(--mute);max-width:36em}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:clamp(24px,4vw,56px);align-items:center}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:1.4rem}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:8px;border:1.5px solid var(--teal);color:var(--teal);font-weight:600;text-decoration:none;background:transparent;font-size:15px;cursor:pointer}
+.btn.primary{background:var(--teal);color:var(--bg)}
+.btn:hover{filter:brightness(1.08)}
+.btn:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid color-mix(in srgb,var(--teal) 45%,transparent);outline-offset:2px}
+.facts{display:flex;flex-wrap:wrap;gap:6px 22px;margin-top:1.4rem;color:var(--mute);font-size:14px}
+.facts b{color:var(--ink);font-size:17px;margin-right:4px}
+/* worksheet */
+.sheet{border:1px solid var(--rule);border-radius:12px;background:var(--panel);padding:18px 18px 16px;position:relative;box-shadow:0 1px 0 var(--rule)}
+.sheet-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;border-bottom:1.5px solid var(--ink);padding-bottom:8px;margin-bottom:12px}
+.sheet-h b{font-family:"Libre Caslon Text",serif;font-size:18px}
+.sheet-h span{font-size:13px;color:var(--mute)}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.loc{border:1px solid var(--rule);border-radius:8px;background:var(--bg);padding:8px}
+.loc i{font-style:normal;font-size:13px;color:var(--mute);display:block;margin-bottom:4px}
+.ag{display:block;font:600 15px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;padding:3px 6px;border-radius:5px;margin-top:3px;white-space:nowrap}
+.ag small{font-weight:400;color:var(--mute);font-size:12px;margin-left:4px}
+.ag.dsa{background:var(--redbg);color:var(--red);outline:1px solid var(--red)}
+.abs{margin-top:14px}
+.abs>i{font-style:normal;font-size:13px;color:var(--mute)}
+.ab{display:grid;grid-template-columns:4.2em minmax(0,1fr) 4.4em;gap:8px;align-items:center;font-size:14px;margin-top:6px}
+.ab span:first-child{font:600 14px ui-monospace,Menlo,monospace}
+.bar{height:10px;border-radius:5px;background:var(--rule);position:relative;overflow:hidden}
+.bar b{position:absolute;inset:0 auto 0 0;background:var(--teal);border-radius:5px}
+.ab.hit .bar b{background:var(--red)}
+.ab em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums}
+.cut{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink)}
+.stamp{position:absolute;right:16px;bottom:58px;transform:rotate(-8deg);border:3px solid var(--red);color:var(--red);font:700 22px/1 "Libre Caslon Text",serif;padding:8px 12px;border-radius:6px;background:color-mix(in srgb,var(--bg) 80%,transparent);letter-spacing:.04em}
+.sheet-f{font-size:13px;color:var(--mute);margin-top:12px}
+/* sections */
+.alt{background:var(--tealbg)}
+.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 36px;margin-top:1.2rem}
+.cols p{color:var(--mute);font-size:15px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px;margin-top:1rem}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:600;border-bottom:1.5px solid var(--ink)}
+td:first-child{font-weight:600}
+.two{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:clamp(24px,4vw,56px)}
+.note{font-size:14px;color:var(--mute)}
+.road{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin-top:1.2rem;border-top:3px solid var(--teal)}
+.road div{padding:14px 20px 4px 0;position:relative}
+.road div::before{content:"";position:absolute;top:-9px;left:0;width:15px;height:15px;border-radius:50%;background:var(--bg);border:3px solid var(--teal)}
+.road h3{margin-top:10px}
+.road ul{margin:.3rem 0 0;padding-left:1.1em;color:var(--mute);font-size:15px}
+footer{border-top:1px solid var(--rule);font-size:14px;color:var(--mute)}
+footer .wrap{display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px}
+@media(max-width:900px){.hero,.two,.dl{grid-template-columns:minmax(0,1fr)}.cols{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.cols,.road,.dl{grid-template-columns:minmax(0,1fr)}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.road{border-top:0;border-left:3px solid var(--teal);padding-left:18px}.road div::before{top:18px;left:-28px}.stamp{font-size:18px;bottom:64px}table{font-size:14px}th,td{padding:8px 6px}}
+.dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:1.2rem}
+.card{border:1px solid var(--rule);border-radius:12px;background:var(--bg);padding:18px}
+.card p{color:var(--mute);font-size:15px}
+.card .btn{margin-top:.8rem}
+.warn{border-left:4px solid var(--red);padding:10px 14px;background:var(--redbg);border-radius:6px;font-size:15px;margin-top:1rem}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+@media(max-width:900px){.dl{grid-template-columns:minmax(0,1fr)}}
+.sheet .stamp{position:static;display:inline-block;transform:rotate(-4deg);margin-top:12px}
+</style>
+</head>
+<body>
+<header class="band">
+  <div class="wrap hero">
+    <div>
+      <h1>Open HLA Virtual Crossmatch</h1>
+      <p class="lead" style="margin-top:1rem">An open-source vXM toolkit and a shared effort to make HLA laboratories' crossmatch rules explicit, comparable and, where we agree, harmonized.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://hla-vxm.streamlit.app/">Try the demo</a>
+        <a class="btn" href="#download">Download the desktop app</a>
+        <a class="btn" href="#feedback">Share your lab's practice</a>
+        
+      </div>
+      <div class="facts"><span><b>v1.0.0</b>first public release</span><span><b>IPD-IMGT/HLA</b>serology, G and P groups</span><span><b>NMDP</b>allele codes</span><span><b>PDF · XML</b>reports</span></div>
+    </div>
+    <div class="sheet" aria-label="Example virtual crossmatch worksheet with synthetic data">
+      <div class="sheet-h"><b>Virtual crossmatch</b><span>synthetic example · cutoff MFI 3000</span></div>
+      <div class="grid">
+        <div class="loc"><i>A</i><span class="ag">A*02:01<small>A2</small></span><span class="ag dsa">A*24:02<small>A24</small></span></div>
+        <div class="loc"><i>B</i><span class="ag dsa">B*07:02<small>B7</small></span><span class="ag">B*08:01<small>B8</small></span></div>
+        <div class="loc"><i>DRB1</i><span class="ag">03:01:01G<small>DR17</small></span><span class="ag">15:AB<small>DR15</small></span></div>
+        <div class="loc"><i>DQB1</i><span class="ag dsa">DQB1*02:01<small>DQ2</small></span><span class="ag">06:02<small>DQ6</small></span></div>
+      </div>
+      <div class="abs"><i>Recipient antibodies (single antigen beads)</i>
+        <div class="ab hit"><span>B7</span><span class="bar"><b style="width:83%"></b><span class="cut" style="left:20%"></span></span><em>12,500</em></div>
+<div class="ab hit"><span>A24</span><span class="bar"><b style="width:55%"></b><span class="cut" style="left:20%"></span></span><em>8,200</em></div>
+<div class="ab hit"><span>DQ2</span><span class="bar"><b style="width:43%"></b><span class="cut" style="left:20%"></span></span><em>6,400</em></div>
+<div class="ab"><span>B8</span><span class="bar"><b style="width:12%"></b><span class="cut" style="left:20%"></span></span><em>1,800</em></div>
+<div class="ab"><span>DR4</span><span class="bar"><b style="width:6%"></b><span class="cut" style="left:20%"></span></span><em>900</em></div>
+      </div>
+      <p class="sheet-f">Donor typing → serology → antibody list, direct or through the broad antigen. Anti-B8 is below the cutoff, so B8 is not a DSA.</p>
+      <div class="stamp">POSITIVE · 3 DSA</div>
+    </div>
+  </div>
+</header>
+
+<section class="band alt">
+  <div class="wrap">
+    <h2>What it does today</h2>
+    <p class="lead">Built around how a laboratory actually works: its own reports in, its own rules applied, a reviewable result out.</p>
+    <div class="cols">
+      <div><h3>Reads your files</h3><p>Lab NGS and UNet typing reports, LIS antibody reports with Class I and II side by side, Luminex xPONENT raw data with the kit's lot file.</p></div>
+      <div><h3>Current nomenclature</h3><p>Serology from an IPD-IMGT/HLA WMDA release you choose or upload. G and P groups, NMDP codes expanded, an ambiguity list for every entry.</p></div>
+      <div><h3>Your lab's rules</h3><p>MFI cutoff, DQ/DP as single chains or heterodimers, vendor-serology comparison, solid organ (HvG) or HSCT (both directions).</p></div>
+      <div><h3>Shows its reasoning</h3><p>Each donor typing traced from G code to serology to antibody. Anything that leaves the path is listed with the reason and the comparisons still open.</p></div>
+      <div><h3>Epitopes</h3><p>Eplet mismatch (HLAMatchmaker principle) and an eplet analysis of the full bead panel, using the eplet table your laboratory supplies.</p></div>
+      <div><h3>Reports</h3><p>A crossmatch report in PDF and XML, and a typing report per person with G/P groups, positive specificities and cPRA.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="download">
+  <div class="wrap">
+    <h2>Use it</h2>
+    <p class="lead">The web app is for trying it with synthetic data. For real cases, use the desktop app: it runs on your own computer only, and patient files never leave it.</p>
+    <div class="dl">
+      <div class="card"><h3>Web app</h3><p>Nothing to install. Built-in examples and your own synthetic files. Do not upload patient data to a hosted server.</p><a class="btn primary" href="https://hla-vxm.streamlit.app/">Open the web app</a></div>
+      <div class="card"><h3>Desktop app</h3><p>Windows 10/11, macOS (Apple silicon), Linux. Serves on 127.0.0.1 only; works offline with the reference files your lab supplies.</p><a class="btn primary" href="https://github.com/bluebut11-EO/hla_vxm/releases/latest">Download v1.0.0</a><p class="note" style="margin-top:.6rem">Unsigned for now: Windows → <i>More info → Run anyway</i>; macOS → right-click → <i>Open</i>. <a href="https://github.com/bluebut11-EO/hla_vxm/blob/main/desktop/README.md">First-launch guide</a></p></div>
+      <div class="card"><h3>Source</h3><p>Python, Streamlit. Run it, read it, test it: <code>pip install -r requirements.txt</code> then <code>streamlit run app.py</code>.</p><a class="btn" href="https://github.com/bluebut11-EO/hla_vxm">Source on GitHub</a></div>
+    </div>
+    <p class="warn"><b>Not a medical device.</b> An interpretation aid for trained histocompatibility staff. Each laboratory validates it against its own SOP before any clinical use, and a qualified director confirms every result.</p>
+  </div>
+</section>
+
+<section class="band alt">
+  <div class="wrap">
+    <h2>Where laboratories differ</h2>
+    <p class="lead">The same donor and the same serum can give different answers in two good laboratories. These are the choices behind that. The feedback form asks about each one.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Choice</th><th>Common options</th><th>Effect on the call</th></tr></thead>
+      <tbody>
+        <tr><td>MFI cutoff</td><td>1000 · 2000 · 3000 · 5000, by locus or bead</td><td>Which specificities become unacceptable antigens</td></tr>
+        <tr><td>DQ / DP antibodies</td><td>Each chain separately, or the heterodimer</td><td>A DQA1*05/DQB1*02 bead can flag a donor with only one chain</td></tr>
+        <tr><td>Comparison level</td><td>Vendor serology, or molecular name</td><td>Fewer beads than alleles; deceased donors still reported in serology</td></tr>
+        <tr><td>Normalisation</td><td>Raw, background-corrected, NBG ratio</td><td>Weak and borderline beads move across the cutoff</td></tr>
+        <tr><td>Broad / split</td><td>Broad covers splits; split-only</td><td>Whether anti-B5 counts against a donor B51</td></tr>
+        <tr><td>Unresolved typing</td><td>Indeterminate, or nearest serology</td><td>NMDP codes and ambiguous G groups</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band" id="feedback">
+  <div class="wrap two">
+    <div>
+      <h2>Tell us how your laboratory does it</h2>
+      <p>Your cutoff, how you read DQ/DP antibodies, your LIS and report format, and what you wish a tool did. The answers decide what gets built next and feed a proposal for shared, documented rules that any laboratory can load and audit.</p>
+      <p class="warn"><b>No patient data.</b> No names, identifiers or real results, not even partial ones. Describe formats and rules, or attach a synthetic example.</p>
+    </div>
+    <div class="dl" style="grid-template-columns:minmax(0,1fr);margin-top:0">
+      <div class="card"><h3>Lab requirement or feature request</h3><p>A short form: your role, programs, your lab's practice, what you need. Volunteer as a tester there too.</p><a class="btn primary" href="https://github.com/bluebut11-EO/hla_vxm/issues/new?template=lab_feedback.yml">Open the form</a></div>
+      <div class="card"><h3>Something wrong?</h3><p>A wrong result, an error, a file it could not read. Reproduce it with made-up data.</p><a class="btn" href="https://github.com/bluebut11-EO/hla_vxm/issues/new?template=bug_report.yml">Report a bug</a></div>
+    </div>
+  </div>
+</section>
+
+<section class="band alt">
+  <div class="wrap">
+    <h2>Roadmap</h2>
+    <div class="road">
+      <div><h3>Now · v1.0</h3><ul><li>Web demo and desktop app (Windows, macOS, Linux)</li><li>Lab practice feedback and testers</li><li>Version printed on every report</li></ul></div>
+      <div><h3>Next · v1.x</h3><ul><li>Rule sets as shareable, versioned files</li><li>Typing exchange in NMDP HML and GL String</li><li>Synthetic benchmark cases for inter-lab comparison</li></ul></div>
+      <div><h3>Later · v2</h3><ul><li>Signed installers and updates</li><li>Proposal to ASHI and IHIW working groups</li><li>Validation toolkit for each laboratory</li></ul></div>
+    </div>
+  </div>
+</section>
+
+<footer class="band">
+  <div class="wrap"><span>Open HLA Virtual Crossmatch v1.0.0 · EunSang · open source on <a href="https://github.com/bluebut11-EO/hla_vxm">GitHub</a></span><span>Research and education tool, not a medical device. Each laboratory validates before clinical use.</span></div>
+</footer>
+</body>
+</html>
