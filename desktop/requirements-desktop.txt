@@ -1,6 +1,0 @@
-# Packaging the desktop app (desktop/build.py), on top of requirements.txt.
-pyinstaller>=6.10
-# Native app window. Windows uses Edge WebView2 (built into Windows 10/11),
-# macOS uses WebKit. On Linux the app opens in the default browser instead
-# (a native window there needs GTK/Qt system libraries).
-pywebview>=5.0; sys_platform == "win32" or sys_platform == "darwin"

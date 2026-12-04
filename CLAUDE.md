@@ -21,7 +21,6 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   from `hla_vxm.py`. Keep this engine/UI separation intact.
 - `requirements.txt` — dependencies (streamlit, openpyxl, pdfplumber,
   reportlab, hla-serologic-converter).
-- `desktop/` — the desktop app (see "Desktop app" below).
 
 ## App layout (`app.py`)
 - Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
@@ -249,25 +248,10 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   anything it could not convert in `unconverted` — keeping an allele in the
   list would read as "no antibody" against a donor antigen.
 
-## Desktop app (`desktop/`)
-- `launcher.py` runs the SAME `app.py`: a child process (`--serve PORT`, the
-  same executable) runs Streamlit on 127.0.0.1 ONLY; the parent shows it in a
-  pywebview window (Windows/macOS) or the default browser (Linux) and stops
-  the child when it closes. Never bind 0.0.0.0: a lab PC must not serve PHI.
-- `HLA_VXM_DESKTOP=1` makes `app.py` say it runs locally. No usage stats,
-  no log files (a windowed app's stdout/stderr go to devnull).
-- app.py is shipped as a data file, so `serve()` imports what it needs for
-  PyInstaller to see it. A new third-party import in app.py/hla_vxm.py must
-  be added there too, or the packaged app fails on that feature.
-- `build.py` (PyInstaller, onedir) builds for the platform it runs on; the
-  `Desktop app` workflow builds and smoke-tests Windows, macOS and Linux.
-  Builds are unsigned (first-launch steps in `desktop/README.md`).
-
 ## Run
     pip install -r requirements.txt
     streamlit run app.py        # opens http://localhost:8501
     python3 hla_vxm.py          # runs the engine's demo in the terminal
-    python desktop/launcher.py  # the desktop version, from source
 
 ## Working notes
 - Korean explanations are welcome.
