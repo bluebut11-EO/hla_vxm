@@ -121,10 +121,13 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   table only when the user presses the button, at most daily, cached ONCE
   per server (`st.cache_resource`), or
   takes an upload; a failed download is remembered for the session.
-- The NMDP table is LARGE. Nothing may fetch or parse it on a page load:
-  a download on every first view ran the hosted app out of memory ("Oh no.
-  Error running app", no traceback). `MacTable.codes` keeps one string per
-  code ("01/02"); `subtypes()` splits it on lookup.
+- The NMDP table is LARGE. Nothing may fetch or parse it on a page load,
+  and it is NEVER held in memory: a download or upload is streamed line by
+  line into a SQLite index in the temp folder (`build_mac_index`) and each
+  code is looked up on demand (`MacTable.subtypes`). Holding it as Python
+  objects ran the hosted app out of memory ("Oh no. Error running app", no
+  traceback). The index is public reference data, never patient data.
+  `parse_mac_table` (in memory) is for small text only, e.g. tests.
 - `allele_to_serology` reads an NMDP code: one antigen across its alleles ->
   mapped; otherwise ambiguous (candidates) -> indeterminate, never dropped.
 - G / P need the IPD-IMGT/HLA source (`allele_groups`). A 2-field allele

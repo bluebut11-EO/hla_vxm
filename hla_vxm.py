@@ -44,7 +44,9 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
+from contextlib import closing
 from dataclasses import dataclass, field
 
 
@@ -429,56 +431,134 @@ _MAC_LINE_RE = re.compile(r"^\*?\s*([A-Z]{2,5})\s+([0-9:/A-Z]*\d[0-9:/A-Z]*)\s*$
 
 @dataclass
 class MacTable:
-    # code -> its subtypes as written in the file ("01/02"). Kept as ONE
-    # string per code: the NMDP table is very large, and a tuple of strings
-    # per code multiplies its memory several times (a hosted app runs out).
+    """The NMDP code table: code -> its subtypes as written ("01/02").
+
+    The real table lists every code NMDP ever issued and does not fit in a
+    hosted app's memory as Python objects (it crashed Streamlit Cloud). So a
+    downloaded or uploaded table is streamed into a small SQLite index on
+    disk (`path`) and each code is looked up when it is needed. `codes` (in
+    memory) is only for small tables built from text, e.g. in tests. The
+    index holds public reference data, never patient data.
+    """
     codes: dict[str, str] = field(default_factory=dict)
     updated: str = ""              # the file's "LAST UPDATED" line, if any
     source: str = ""
+    path: str | None = None        # SQLite index; None = use `codes`
+    count: int = 0                 # number of codes in the index
 
     def subtypes(self, code: str) -> tuple[str, ...] | None:
         """'AB' -> ('01', '02'); None if the code is not in the table."""
-        raw = self.codes.get(code.upper())
+        code = code.upper()
+        if self.path:
+            import sqlite3
+            with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT subtypes FROM mac WHERE code = ?",
+                                 (code,)).fetchone()
+            raw = row[0] if row else None
+        else:
+            raw = self.codes.get(code)
         return None if raw is None else tuple(s for s in raw.split("/") if s)
+
+    @property
+    def size(self) -> int:
+        return self.count if self.path else len(self.codes)
 
     @property
     def label(self) -> str:
         when = f", updated {self.updated}" if self.updated else ""
-        return f"NMDP codes: {len(self.codes):,}{when} ({self.source})"
+        return f"NMDP codes: {self.size:,}{when} ({self.source})"
 
 
-def parse_mac_table(text: str, source: str = "file") -> MacTable:
-    """numer.v3.txt -> MacTable. Lines: [*] CODE SUBTYPES ("AB  01/02")."""
-    table = MacTable(source=source)
-    for raw in io.StringIO(text):      # line by line: no second copy of the file
+def _mac_rows(lines, found: dict):
+    """Yield (code, subtypes) from numer.v3 lines; the update date goes in `found`."""
+    for raw in lines:
         line = raw.strip()
         if line.upper().startswith("LAST UPDATED"):
-            table.updated = line.split(":", 1)[-1].strip()
+            found["updated"] = line.split(":", 1)[-1].strip()
             continue
         match = _MAC_LINE_RE.match(line.replace("\t", " "))
         if match:
-            table.codes[match.group(1).upper()] = match.group(2)
-    return table
+            yield match.group(1).upper(), match.group(2)
 
 
-def mac_table_from_upload(name: str, data: bytes, source: str = "uploaded") -> MacTable:
-    """An uploaded numer.v3.txt, or the zip NMDP distributes."""
+def parse_mac_table(text: str, source: str = "file") -> MacTable:
+    """A small numer.v3 text -> an in-memory MacTable (tests, examples).
+
+    For the real NMDP file use mac_table_from_upload / download_mac_table,
+    which build an on-disk index instead.
+    """
+    found: dict = {}
+    codes = dict(_mac_rows(io.StringIO(text), found))
+    return MacTable(codes=codes, updated=found.get("updated", ""), source=source)
+
+
+def _mac_index_dir() -> str:
+    """Folder for NMDP indexes; indexes older than two days are removed."""
+    import tempfile
+    import time
+    folder = os.path.join(tempfile.gettempdir(), "hla_vxm_nmdp")
+    os.makedirs(folder, exist_ok=True)
+    for name in os.listdir(folder):
+        item = os.path.join(folder, name)
+        try:
+            if time.time() - os.path.getmtime(item) > 2 * 86400:
+                os.remove(item)
+        except OSError:
+            pass
+    return folder
+
+
+def build_mac_index(lines, source: str, folder: str | None = None) -> MacTable:
+    """Stream numer.v3 lines into a SQLite index; memory stays small."""
+    import sqlite3
+    import uuid
+    path = os.path.join(folder or _mac_index_dir(), f"mac-{uuid.uuid4().hex}.sqlite")
+    found: dict = {}
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode = OFF")
+        db.execute("PRAGMA synchronous = OFF")
+        db.execute("CREATE TABLE mac (code TEXT PRIMARY KEY, subtypes TEXT) WITHOUT ROWID")
+        db.executemany("INSERT OR REPLACE INTO mac VALUES (?, ?)", _mac_rows(lines, found))
+        count = db.execute("SELECT COUNT(*) FROM mac").fetchone()[0]
+        db.commit()
+    return MacTable(updated=found.get("updated", ""), source=source, path=path, count=count)
+
+
+def _mac_lines_from_file(fileobj, name: str):
+    """Text lines of numer.v3, from the .txt or from the zip NMDP distributes."""
+    import zipfile
     if name.lower().endswith(".zip"):
-        import zipfile
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            member = next((m for m in archive.namelist() if m.lower().endswith(".txt")), None)
-            if member is None:
-                raise ValueError("no .txt file in the zip")
-            data = archive.read(member)
-    return parse_mac_table(data.decode("utf-8", errors="replace"), source)
+        archive = zipfile.ZipFile(fileobj)
+        member = next((m for m in archive.namelist() if m.lower().endswith(".txt")), None)
+        if member is None:
+            raise ValueError("no .txt file in the zip")
+        fileobj = archive.open(member)
+    return io.TextIOWrapper(fileobj, encoding="utf-8", errors="replace")
 
 
-def download_mac_table(url: str = NMDP_MAC_URL, timeout: float = 15) -> MacTable:
-    """Fetch the current NMDP code table. Network: call it explicitly."""
+def mac_table_from_upload(name: str, data: bytes, source: str = "uploaded",
+                          folder: str | None = None) -> MacTable:
+    """An uploaded numer.v3.txt, or the zip NMDP distributes -> indexed table."""
+    with _mac_lines_from_file(io.BytesIO(data), name) as lines:
+        return build_mac_index(lines, source, folder)
+
+
+def download_mac_table(url: str = NMDP_MAC_URL, timeout: float = 30,
+                       folder: str | None = None) -> MacTable:
+    """Fetch the current NMDP code table. Network: call it explicitly.
+
+    The zip is streamed to a temporary file (never held in memory whole),
+    indexed, and deleted.
+    """
+    import shutil
+    import tempfile
     from urllib.request import urlopen
-    with urlopen(url, timeout=timeout) as response:      # noqa: S310 — fixed https URL
-        data = response.read()
-    return mac_table_from_upload(url.rsplit("/", 1)[-1], data, "NMDP download")
+    with tempfile.TemporaryFile() as spool:
+        with urlopen(url, timeout=timeout) as response:  # noqa: S310 — fixed https URL
+            shutil.copyfileobj(response, spool, 1 << 20)
+        spool.seek(0)
+        with _mac_lines_from_file(spool, url.rsplit("/", 1)[-1]) as lines:
+            return build_mac_index(lines, "NMDP download", folder)
 
 
 def is_mac(entry: str) -> bool:
@@ -509,7 +589,7 @@ _mac_table: MacTable | None = None
 def use_mac_table(table: MacTable | None) -> None:
     """Make NMDP codes readable everywhere (serology, trace, crossmatch)."""
     global _mac_table
-    _mac_table = table if table and table.codes else None
+    _mac_table = table if table and table.size else None
 
 
 def mac_table() -> MacTable | None:

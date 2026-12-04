@@ -809,7 +809,7 @@ def mac_reference() -> None:
                 st.session_state["_mac_sig"] = signature
             table = st.session_state.get("mac_upload")
     use_mac_table(table)
-    if table and table.codes:
+    if table and table.size:
         st.success(table.label)
     elif choice != "none" and table is not None:
         st.error("No codes found in that file.")
@@ -834,7 +834,7 @@ with reference_status:
         f'<p class="ref"><b>Serology</b><br>{html.escape(serology_source())}</p>'
         f'<p class="ref"><b>Eplet table</b><br>{html.escape(eplet_label)}</p>'
         f'<p class="ref"><b>NMDP codes</b><br>'
-        f'{f"{len(mac_table().codes):,} codes" if mac_table() else "none"}</p>'
+        f'{f"{mac_table().size:,} codes" if mac_table() else "none"}</p>'
         f'<p class="ref"><b>Bead lot</b><br>'
         f'{f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
         unsafe_allow_html=True)
