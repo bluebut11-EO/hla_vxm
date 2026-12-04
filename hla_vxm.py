@@ -49,6 +49,10 @@ import re
 from contextlib import closing
 from dataclasses import dataclass, field
 
+__version__ = "1.0.0"
+"""Printed on every report, so a result can be traced to the code that made it."""
+SOFTWARE = f"Open HLA vXM {__version__}"
+
 
 # ---------------------------------------------------------------------------
 # 1. Reference data (illustrative subset — replace with official UNOS/IMGT-HLA)

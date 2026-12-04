@@ -1,0 +1,51 @@
+name: Lab requirement / feature request
+description: Tell us how your laboratory works and what the app should do.
+title: "[Lab] "
+labels: ["lab-feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not include patient data.** No names, IDs, dates of birth, real typings or antibody results — not even partial or "de-identified" ones. Describe formats and rules instead, or attach a synthetic example.
+  - type: dropdown
+    id: role
+    attributes:
+      label: Your role
+      options: [Laboratory director, Technologist / CHS, Transplant clinician, Bioinformatician / IT, Researcher, Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: program
+    attributes:
+      label: Program
+      multiple: true
+      options: [Kidney, Liver, Heart / lung, Pancreas, HSCT, Other]
+  - type: input
+    id: region
+    attributes:
+      label: Country / region (optional)
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need?
+      description: The task, the rule your lab follows, and where the current app falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: practice
+    attributes:
+      label: How does your lab do it today?
+      description: e.g. MFI cutoff and normalization, DQ/DP interpretation, LIS (HistoTrac, SoftHLA, …), report format.
+  - type: checkboxes
+    id: tester
+    attributes:
+      label: Testing
+      options:
+        - label: I would test a new version with synthetic or validated de-identified data under my lab's rules.
+  - type: checkboxes
+    id: nophi
+    attributes:
+      label: Confirmation
+      options:
+        - label: This issue contains no patient data.
+          required: true

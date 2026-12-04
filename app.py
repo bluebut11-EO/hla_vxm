@@ -259,6 +259,8 @@ with st.sidebar:
         st.caption("🖥 **Desktop app** — running on this computer only "
                    "(127.0.0.1). Patient files are not sent anywhere; the "
                    "network is used only for the reference downloads you ask for.")
+    st.caption(f"{_engine.SOFTWARE} · [source & downloads]"
+               "(https://github.com/bluebut11-EO/hla_vxm)")
     st.caption("Uploads are parsed in memory and never written to disk. "
                "Identifiers you type are used only to check that a file "
                "belongs to that person; nothing is read out of the file, "
@@ -1516,6 +1518,7 @@ with tab_results:
 
 def report_settings() -> list[tuple[str, str]]:
     rows = [
+        ("Software", _engine.SOFTWARE),
         ("Transplant type", "HSCT" if transplant == "hsct" else "Solid organ"),
         ("Donor relationship", relationship.capitalize()),
         ("Match grade" if transplant == "hsct" else "Loci compared", grade),
@@ -1648,7 +1651,8 @@ def typing_report_tab() -> None:
 
     report = build_typing_report(
         party, typed,
-        settings=[("Serology source", serology_source()),
+        settings=[("Software", _engine.SOFTWARE),
+                  ("Serology source", serology_source()),
                   ("NMDP code table", mac_table().label if mac_table() else "none loaded")]
         + ([("Donor type", "Deceased" if deceased_donor() else "Living")]
            if party == "Donor" else [])

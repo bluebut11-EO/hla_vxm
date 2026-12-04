@@ -22,6 +22,19 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - `requirements.txt` — dependencies (streamlit, openpyxl, pdfplumber,
   reportlab, hla-serologic-converter).
 - `desktop/` — the desktop app (see "Desktop app" below).
+- `docs/index.html` — the public project site (GitHub Pages, static, no
+  scripts). Feedback goes to GitHub issue forms (`.github/ISSUE_TEMPLATE/`),
+  which forbid patient data.
+- `README.md`, `CHANGELOG.md`, `CITATION.cff` — front page, versions, citation.
+
+## Versions
+- `__version__` in `hla_vxm.py` (SemVer). `SOFTWARE` ("Open HLA vXM x.y.z")
+  is printed in the sidebar and in the settings of EVERY report, so a result
+  traces to the code that made it. MAJOR = a change that can alter a call or
+  a report's meaning; MINOR = features; PATCH = fixes that change no call.
+- A release = bump `__version__`, CITATION.cff and CHANGELOG.md together,
+  merge, then tag `vX.Y.Z` on main: the Desktop app workflow attaches the
+  three builds to the GitHub release.
 
 ## App layout (`app.py`)
 - Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI

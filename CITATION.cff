@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Open HLA vXM: an open, transparent HLA virtual crossmatch workflow"
+version: 1.0.0
+type: software
+authors:
+  - given-names: EunSang
+repository-code: "https://github.com/bluebut11-EO/hla_vxm"
+url: "https://bluebut11-eo.github.io/hla_vxm/"
+keywords:
+  - HLA
+  - histocompatibility
+  - virtual crossmatch
+  - donor-specific antibody
+  - IPD-IMGT/HLA
+  - transplantation
