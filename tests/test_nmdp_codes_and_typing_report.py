@@ -69,14 +69,31 @@ def imgt(tmp_path):
 
 # --- NMDP codes -----------------------------------------------------------------
 
-def test_code_table_is_read_from_text_or_zip():
+def test_code_table_is_read_from_text_or_zip(tmp_path):
     table = v.parse_mac_table(MAC_FILE)
     assert table.subtypes("AB") == ("01", "05") and table.updated == "2099-01-01"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("numer.v3.txt", MAC_FILE)
-    assert v.mac_table_from_upload("numer.v3.zip", buffer.getvalue()).codes == table.codes
+    indexed = v.mac_table_from_upload("numer.v3.zip", buffer.getvalue(), folder=str(tmp_path))
+    assert indexed.size == table.size and indexed.updated == table.updated
+    assert all(indexed.subtypes(c) == table.subtypes(c) for c in table.codes)
+    assert indexed.subtypes("ZZZZ") is None
 
+
+
+def test_large_tables_are_indexed_on_disk_not_held_in_memory(tmp_path):
+    # The real NMDP file crashed the hosted app when held in memory: a plain
+    # .txt upload and a download both go to the on-disk index.
+    table = v.mac_table_from_upload("numer.v3.txt", MAC_FILE.encode(), folder=str(tmp_path))
+    assert table.path and not table.codes and table.subtypes("AB") == ("01", "05")
+    archive = tmp_path / "numer.v3.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("numer.v3.txt", MAC_FILE)
+    fetched = v.download_mac_table(archive.as_uri(), folder=str(tmp_path))
+    assert fetched.source == "NMDP download" and fetched.size == table.size
+    v.use_mac_table(fetched)
+    assert v.expand_mac("A*02:AB", fetched) == ["A*02:01", "A*02:05"]
 
 def test_codes_expand_with_and_without_their_own_first_field():
     table = v.parse_mac_table(MAC_FILE)
