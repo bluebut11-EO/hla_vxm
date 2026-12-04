@@ -98,6 +98,14 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   public reference files, not patient data; they sit in a temporary folder
   only while hla-sero reads them. Cached by content hash.
 - `tests/test_serology_source.py` uses synthetic WMDA files: `python -m pytest`.
+- The active serology source and NMDP table are ContextVars, NOT module
+  globals: Streamlit sessions are threads of one process, and a global let
+  one user's uploaded files decide another user's crossmatch. The app sets
+  both on every run before computing.
+- Text from files or the user that reaches `unsafe_allow_html` goes through
+  `html.escape`, and into Markdown through `md_safe` (escapes all Markdown
+  control characters): a crafted WMDA/lot/eplet file could otherwise run
+  script on the app's origin or make the browser fetch an outside URL.
 
 ## Antibody eplet analysis (`eplet_antibody_analysis`)
 - Input: the FULL bead panel (negatives included; `ab_full` in the app),

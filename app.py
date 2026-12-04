@@ -14,6 +14,7 @@ import html
 import importlib
 import io
 import os
+import re
 from dataclasses import dataclass
 
 import streamlit as st
@@ -437,9 +438,17 @@ for key, (_, default) in DEMO_INPUTS.items():
     st.session_state.setdefault(key, default)
 
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]()!<>#|~$])")
+
+
 def md_safe(text: str) -> str:
-    """Escape '*' so A*02:01 is not read as Markdown italics."""
-    return text.replace("*", "\\*")
+    """Escape Markdown and HTML control characters in file or typed text.
+
+    Not only '*' (A*02:01 would turn italic): a cell such as
+    "![](https://…)" in an uploaded file must stay text, or the browser
+    fetches an outside URL the moment the list is shown.
+    """
+    return _MD_SPECIAL.sub(r"\\\1", str(text))
 
 
 def apply_input(key: str, text: str) -> None:
@@ -1293,11 +1302,12 @@ def verdict_banner(verdict: str, hits: int) -> None:
 def crossmatch_section(a: Analysis) -> None:
     facts_left, facts_right = st.columns(2)
     facts_left.markdown('<p class="factline">Donor serologic type<br><b class="mono">'
-                        + (", ".join(a.result.donor_antigens) or "—")
+                        + (html.escape(", ".join(a.result.donor_antigens)) or "—")
                         + "</b></p>", unsafe_allow_html=True)
     facts_right.markdown('<p class="factline">Unacceptable antigens '
                          f'(MFI ≥ {mfi_cutoff})<br><b class="mono">'
-                         + (", ".join(vendor_name(u) for u in sorted(a.ua)) or "none")
+                         + (html.escape(", ".join(vendor_name(u) for u in sorted(a.ua)))
+                            or "none")
                          + "</b></p>", unsafe_allow_html=True)
     st.markdown("#### Donor-specific antibodies (DSA)")
     if a.result.hits:

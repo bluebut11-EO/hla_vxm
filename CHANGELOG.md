@@ -34,3 +34,10 @@ version that produced it.
   cPRA); software version and reference data printed on each.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
+
+**Security (pre-release review)**
+- Serology source and NMDP table are kept per session, so on a shared server
+  one user's uploaded reference files can no longer change another user's
+  crossmatch.
+- Text read from uploaded reference files is escaped before it is shown, so
+  a crafted file cannot run script in the page or load outside URLs.

@@ -114,3 +114,26 @@ def test_missing_release_raises_clear_error(tmp_path):
     with pytest.raises(v.SerologyUnavailable, match="hla-sero update"):
         v.use_imgt_serology(folder=str(tmp_path / "nowhere"))
     assert v.serology_source() == "built-in illustrative table"
+
+
+def test_source_is_per_session_not_shared(imgt):
+    """Streamlit runs each browser session as a thread of one process. One
+    user's uploaded WMDA files or NMDP table must not decide another user's
+    crossmatch, so the active source is held per thread/context."""
+    import threading
+    seen = {}
+
+    def other_session():
+        seen["source"] = v.serology_source()
+        seen["mac"] = v.mac_table()
+
+    v.use_mac_table(v.parse_mac_table("AB\t01/02\n"))
+    try:
+        assert v.serology_source().startswith("IPD-IMGT/HLA")
+        assert v.mac_table() is not None
+        worker = threading.Thread(target=other_session)
+        worker.start()
+        worker.join()
+    finally:
+        v.use_mac_table(None)
+    assert seen == {"source": "built-in illustrative table", "mac": None}
