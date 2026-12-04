@@ -429,9 +429,17 @@ _MAC_LINE_RE = re.compile(r"^\*?\s*([A-Z]{2,5})\s+([0-9:/A-Z]*\d[0-9:/A-Z]*)\s*$
 
 @dataclass
 class MacTable:
-    codes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # code -> its subtypes as written in the file ("01/02"). Kept as ONE
+    # string per code: the NMDP table is very large, and a tuple of strings
+    # per code multiplies its memory several times (a hosted app runs out).
+    codes: dict[str, str] = field(default_factory=dict)
     updated: str = ""              # the file's "LAST UPDATED" line, if any
     source: str = ""
+
+    def subtypes(self, code: str) -> tuple[str, ...] | None:
+        """'AB' -> ('01', '02'); None if the code is not in the table."""
+        raw = self.codes.get(code.upper())
+        return None if raw is None else tuple(s for s in raw.split("/") if s)
 
     @property
     def label(self) -> str:
@@ -442,15 +450,14 @@ class MacTable:
 def parse_mac_table(text: str, source: str = "file") -> MacTable:
     """numer.v3.txt -> MacTable. Lines: [*] CODE SUBTYPES ("AB  01/02")."""
     table = MacTable(source=source)
-    for raw in text.splitlines():
+    for raw in io.StringIO(text):      # line by line: no second copy of the file
         line = raw.strip()
         if line.upper().startswith("LAST UPDATED"):
             table.updated = line.split(":", 1)[-1].strip()
             continue
         match = _MAC_LINE_RE.match(line.replace("\t", " "))
         if match:
-            table.codes[match.group(1).upper()] = tuple(
-                s for s in match.group(2).split("/") if s)
+            table.codes[match.group(1).upper()] = match.group(2)
     return table
 
 
@@ -490,7 +497,7 @@ def expand_mac(entry: str, table: MacTable) -> list[str] | None:
     if not match:
         return None
     gene, family, code = match.group(1).upper(), match.group(2), match.group(3).upper()
-    subtypes = table.codes.get(code)
+    subtypes = table.subtypes(code)
     if subtypes is None:
         return None
     return [f"{gene}*{s}" if ":" in s else f"{gene}*{family}:{s}" for s in subtypes]

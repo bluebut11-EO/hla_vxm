@@ -71,7 +71,7 @@ def imgt(tmp_path):
 
 def test_code_table_is_read_from_text_or_zip():
     table = v.parse_mac_table(MAC_FILE)
-    assert table.codes["AB"] == ("01", "05") and table.updated == "2099-01-01"
+    assert table.subtypes("AB") == ("01", "05") and table.updated == "2099-01-01"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("numer.v3.txt", MAC_FILE)

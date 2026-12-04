@@ -750,9 +750,13 @@ def bead_lot_reference():
     return value
 
 
-@st.cache_data(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
+@st.cache_resource(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
 def nmdp_codes_download() -> MacTable:
-    """The current NMDP table, fetched at most once a day per server."""
+    """The current NMDP table, fetched at most once a day per server.
+
+    cache_resource, not cache_data: the table is large, and cache_data would
+    pickle a fresh copy of it on every rerun. Shared read-only by all sessions.
+    """
     return download_mac_table()
 
 
@@ -762,16 +766,24 @@ def mac_reference() -> None:
          "continuously and never changes an issued one, so an older table is "
          "incomplete, not wrong: a newer code reads as unknown and is flagged.")
     choice = st.radio(
-        "NMDP code table", ["download", "upload", "none"], horizontal=True,
+        "NMDP code table", ["none", "download", "upload"], horizontal=True,
         key="mac_choice",
-        format_func={"download": "Latest from NMDP (refreshed daily)",
-                     "upload": "Upload numer.v3 (.zip / .txt)", "none": "None"}.get)
+        format_func={"none": "None", "download": "Latest from NMDP (refreshed daily)",
+                     "upload": "Upload numer.v3 (.zip / .txt)"}.get)
     table = None
     if choice == "download":
+        # Nothing is fetched until the user asks: the table is large, and a
+        # download on every first page view slowed and crashed the hosted app.
         # A failure is remembered for the session, so reruns do not each wait
         # for the network; "Retry" clears it.
         failed = st.session_state.get("_mac_download_failed")
-        if not failed:
+        if not st.session_state.get("_mac_download_requested"):
+            hint("The NMDP table is large (it lists every code ever issued); "
+                 "it is downloaded once and shared until the next day.")
+            if st.button("Download the NMDP code table"):
+                st.session_state["_mac_download_requested"] = True
+                st.rerun()
+        elif not failed:
             try:
                 table = nmdp_codes_download()
             except Exception as exc:  # noqa: BLE001 — offline, blocked, server down
