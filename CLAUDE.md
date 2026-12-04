@@ -118,8 +118,13 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   replaces it ("01:01/02:01"). "XX" is NOT a code here; hla-sero reads it.
 - NMDP ADDS codes and never changes one, so an old table is incomplete, not
   wrong: an unknown code is flagged, never guessed. The app downloads the
-  table at most daily (`download_mac_table`, explicit network call), or
+  table only when the user presses the button, at most daily, cached ONCE
+  per server (`st.cache_resource`), or
   takes an upload; a failed download is remembered for the session.
+- The NMDP table is LARGE. Nothing may fetch or parse it on a page load:
+  a download on every first view ran the hosted app out of memory ("Oh no.
+  Error running app", no traceback). `MacTable.codes` keeps one string per
+  code ("01/02"); `subtypes()` splits it on lookup.
 - `allele_to_serology` reads an NMDP code: one antigen across its alleles ->
   mapped; otherwise ambiguous (candidates) -> indeterminate, never dropped.
 - G / P need the IPD-IMGT/HLA source (`allele_groups`). A 2-field allele
