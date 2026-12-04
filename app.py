@@ -255,6 +255,10 @@ with st.sidebar:
     st.markdown("### Reference data")
     reference_status = st.container()      # filled once the files are loaded
     st.divider()
+    if os.environ.get("HLA_VXM_DESKTOP"):
+        st.caption("🖥 **Desktop app** — running on this computer only "
+                   "(127.0.0.1). Patient files are not sent anywhere; the "
+                   "network is used only for the reference downloads you ask for.")
     st.caption("Uploads are parsed in memory and never written to disk. "
                "Identifiers you type are used only to check that a file "
                "belongs to that person; nothing is read out of the file, "
