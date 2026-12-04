@@ -35,6 +35,22 @@ the release your laboratory has validated (the four WMDA files, or a zip of
 the release's `wmda/` folder). NMDP codes can be uploaded the same way
 (`numer.v3.zip`).
 
+## Remembering reference files
+
+Tick **⚙ Reference data → Remember these reference files on this computer**
+and the WMDA release, eplet table, NMDP code table and bead lot file you load
+are used again at the next launch. Only these reference files are saved, never
+patient files, in your user folder:
+
+| System | Folder |
+|---|---|
+| Windows | `%APPDATA%\Open HLA vXM\reference` |
+| macOS | `~/Library/Application Support/Open HLA vXM/reference` |
+| Linux | `~/.local/share/Open HLA vXM/reference` |
+
+Untick it to delete every saved copy; **Remove** next to a file forgets that
+one.
+
 ## Build it yourself
 
     pip install -r requirements.txt -r desktop/requirements-desktop.txt

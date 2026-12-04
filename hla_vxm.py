@@ -750,6 +750,96 @@ def _mac_serology(name: str) -> SerologyCall:
 
 
 # ---------------------------------------------------------------------------
+# Reference files kept on this computer (desktop app, opt-in)
+# ---------------------------------------------------------------------------
+# The desktop app can remember the lab's REFERENCE files (WMDA release, eplet
+# table, NMDP code table, bead lot file) between launches, when the user
+# turns this on. Never patient files: only these four kinds are accepted.
+# The web app never calls this (a hosted server is shared by every user).
+
+REFERENCE_KINDS = ("wmda", "eplet", "mac", "lot")
+_REMEMBER_MARK = "remember-on"
+
+
+def reference_store_dir() -> str:
+    """The per-user folder for remembered reference files on this OS."""
+    import sys
+    from pathlib import Path
+    if os.environ.get("HLA_VXM_REFERENCE_DIR"):
+        return os.environ["HLA_VXM_REFERENCE_DIR"]
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return str(base / "Open HLA vXM" / "reference")
+
+
+def _kind_dir(folder: str, kind: str):
+    from pathlib import Path
+    if kind not in REFERENCE_KINDS:
+        raise ValueError(f"not a reference file kind: {kind!r}")
+    return Path(folder) / kind
+
+
+def _safe_file_name(name: str) -> str:
+    """The bare file name, so a stored copy can never land outside its folder."""
+    base = re.split(r"[\\/]", name)[-1].strip()
+    if base in ("", ".", "..") or base.startswith("."):
+        raise ValueError(f"unusable file name: {name!r}")
+    return base
+
+
+def reference_memory_on(folder: str) -> bool:
+    from pathlib import Path
+    return (Path(folder) / _REMEMBER_MARK).is_file()
+
+
+def set_reference_memory(folder: str, on: bool) -> None:
+    """Turn remembering on, or off — off deletes every saved copy."""
+    import shutil
+    from pathlib import Path
+    root = Path(folder)
+    if on:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / _REMEMBER_MARK).write_text("Reference files only; never patient data.\n")
+    elif root.exists():
+        shutil.rmtree(root)
+
+
+def save_reference_files(kind: str, files: list[tuple[str, bytes]], folder: str) -> None:
+    """Replace the saved copy of one kind with these (name, bytes) files."""
+    import shutil
+    target = _kind_dir(folder, kind)
+    names = [_safe_file_name(name) for name, _ in files]
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    for name, (_, data) in zip(names, files):
+        (target / name).write_bytes(data)
+
+
+def load_reference_files(kind: str, folder: str) -> list[tuple[str, bytes]]:
+    target = _kind_dir(folder, kind)
+    if not target.is_dir():
+        return []
+    return [(p.name, p.read_bytes()) for p in sorted(target.iterdir()) if p.is_file()]
+
+
+def has_reference_files(kind: str, folder: str) -> bool:
+    target = _kind_dir(folder, kind)
+    return target.is_dir() and any(p.is_file() for p in target.iterdir())
+
+
+def forget_reference_files(kind: str, folder: str) -> None:
+    import shutil
+    target = _kind_dir(folder, kind)
+    if target.exists():
+        shutil.rmtree(target)
+
+
+# ---------------------------------------------------------------------------
 # 2. Data model
 # ---------------------------------------------------------------------------
 

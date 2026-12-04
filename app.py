@@ -96,6 +96,14 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     build_report,
     report_to_pdf,
     report_to_xml,
+    REFERENCE_KINDS,
+    reference_store_dir,
+    reference_memory_on,
+    set_reference_memory,
+    save_reference_files,
+    load_reference_files,
+    forget_reference_files,
+    has_reference_files,
 )
 
 st.set_page_config(page_title="HLA Virtual Crossmatch", page_icon="🧬",
@@ -262,7 +270,7 @@ with st.sidebar:
                    "network is used only for the reference downloads you ask for.")
     st.caption(f"{_engine.SOFTWARE} · [source & downloads]"
                "(https://github.com/bluebut11-EO/hla_vxm)")
-    st.caption("Uploads are parsed in memory and never written to disk. "
+    st.caption("Patient files are parsed in memory and never written to disk. "
                "Identifiers you type are used only to check that a file "
                "belongs to that person; nothing is read out of the file, "
                "saved, logged or exported.")
@@ -632,6 +640,85 @@ def hint(text: str) -> None:
     st.markdown(f'<p class="hint">{text}</p>', unsafe_allow_html=True)
 
 
+# --- reference files kept for the session (and, opt-in, on this computer) -----
+
+DESKTOP = bool(os.environ.get("HLA_VXM_DESKTOP"))
+REF_DIR = reference_store_dir() if DESKTOP else ""
+
+
+class StoredFile:
+    """A kept reference file, shaped like Streamlit's UploadedFile."""
+
+    def __init__(self, name: str, data: bytes):
+        self.name, self._data, self.size = name, data, len(data)
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+
+def remembering() -> bool:
+    """Desktop app with "Remember on this computer" ticked. Never on the web:
+    a hosted server is shared by every user."""
+    return DESKTOP and reference_memory_on(REF_DIR)
+
+
+def remembered(kind: str) -> int:
+    """1 when this kind has a copy saved on this computer: a new session then
+    opens that source on "upload", so the saved copy is used straight away."""
+    return int(remembering() and has_reference_files(kind, REF_DIR))
+
+
+def reference_hidden(kind: str) -> None:
+    """Note that this kind's uploader is off screen this run."""
+    st.session_state[f"_ref_shown_{kind}"] = False
+
+
+def kept_reference(kind: str, uploaded) -> list[StoredFile]:
+    """The files in use for one kind of reference data.
+
+    A file_uploader forgets its files when it leaves the screen (the source
+    switched away and back), and a reload starts a new session. So: this
+    run's upload wins; otherwise the copy kept for this session; otherwise,
+    on the desktop app with remembering on, the copy saved on this computer.
+    Removing the file in the uploader (x) clears the kept and saved copies.
+    """
+    state = st.session_state
+    if uploaded is not None and not isinstance(uploaded, list):
+        uploaded = [uploaded]
+    files = [StoredFile(f.name, f.getvalue()) for f in uploaded or []]
+    shown_before = state.get(f"_ref_shown_{kind}", False)
+    had_files = state.get(f"_ref_had_{kind}", False)
+    state[f"_ref_shown_{kind}"] = True
+    state[f"_ref_had_{kind}"] = bool(files)
+    if files:
+        state[f"_ref_kept_{kind}"] = files
+        if remembering():
+            save_reference_files(kind, [(f.name, f.getvalue()) for f in files], REF_DIR)
+        return files
+    if shown_before and had_files:          # removed with the uploader's x
+        state.pop(f"_ref_kept_{kind}", None)
+        if remembering():
+            forget_reference_files(kind, REF_DIR)
+        return []
+    kept = state.get(f"_ref_kept_{kind}")
+    where = "kept from earlier in this session"
+    if not kept and remembering():
+        kept = [StoredFile(n, d) for n, d in load_reference_files(kind, REF_DIR)]
+        state[f"_ref_kept_{kind}"] = kept
+        where = "saved on this computer"
+    if not kept:
+        return []
+    note, clear = st.columns([5, 1], vertical_alignment="center")
+    note.caption("Using " + md_safe(", ".join(f.name for f in kept))
+                 + f" — {where}. Upload to replace.")
+    if clear.button("Remove", key=f"_ref_clear_{kind}"):
+        state.pop(f"_ref_kept_{kind}", None)
+        if remembering():
+            forget_reference_files(kind, REF_DIR)
+        st.rerun()
+    return kept
+
+
 # ===========================================================================
 # Layout: a status strip, then one tab per stage of the work.
 #   ① Data  →  ② Review  →  ③ Results  →  ④ Interpretation & export
@@ -650,12 +737,15 @@ def serology_reference() -> None:
     st.markdown("#### Serology — allele → antigen")
     choice = st.radio(
         "Serology source", ["imgt", "upload", "builtin"], key="serology_choice",
+        index=remembered("wmda"),
         horizontal=True,
         format_func={"imgt": "IPD-IMGT/HLA (installed release)",
                      "upload": "IPD-IMGT/HLA (upload WMDA files)",
                      "builtin": "Built-in demo table"}.get,
         help="Every donor allele is converted to its serologic antigen with "
              "this source before it is compared with the antibody list.")
+    if choice != "upload":
+        reference_hidden("wmda")
     if choice == "upload":
         files = st.file_uploader(
             "WMDA files, or a .zip of the release's wmda folder",
@@ -664,8 +754,9 @@ def serology_reference() -> None:
              "an IPD-IMGT/HLA release your laboratory has validated. Public "
              "reference files: they are held in a temporary folder only while "
              "they are read.")
+        files = kept_reference("wmda", files)
         try:
-            found = wmda_files_from_uploads([(f.name, f.getvalue()) for f in files or []])
+            found = wmda_files_from_uploads([(f.name, f.getvalue()) for f in files])
         except Exception as exc:  # noqa: BLE001 — a damaged zip, shown to the user
             st.error(f"Could not read the upload: {exc}")
             found = {}
@@ -710,14 +801,18 @@ def eplet_reference() -> tuple[dict, str]:
          "epitope analysis.")
     source = st.radio(
         "Eplet table", ["none", "upload", "demo"], horizontal=True,
+        index=remembered("eplet"),
         format_func={"none": "None", "upload": "Upload",
                      "demo": "Illustrative demo (not for clinical use)"}.get,
         key="eplet_source")
+    if source != "upload":
+        reference_hidden("eplet")
     if source == "upload":
-        eplet_file = st.file_uploader("Eplet table file", type=UPLOAD_TYPES,
-                                      key="eplet_file")
-        if eplet_file is None:
+        kept = kept_reference("eplet", st.file_uploader(
+            "Eplet table file", type=UPLOAD_TYPES, key="eplet_file"))
+        if not kept:
             return {}, "none"
+        eplet_file = kept[0]
         signature = (eplet_file.name, eplet_file.size)
         if st.session_state.get("_eplet_sig") != signature:
             try:
@@ -730,7 +825,7 @@ def eplet_reference() -> tuple[dict, str]:
         if bad:
             with st.expander(f"{len(bad)} rows not understood"):
                 st.write("\n".join(f"- {md_safe(b)}" for b in bad[:200]))
-        return table, f"uploaded ({len(table)} alleles)"
+        return table, f"uploaded: {eplet_file.name} ({len(table)} alleles)"
     if source == "demo":
         st.warning("The demo table is a small invented teaching set. It is not "
                    "the Eplet Registry and must not be used for a patient.")
@@ -739,14 +834,17 @@ def eplet_reference() -> tuple[dict, str]:
 
 
 def bead_lot_reference():
-    """The Luminex kit's lot file (bead region → specificity), or None."""
+    """The Luminex kit's lot file (bead region → specificity) and its file
+    name, or (None, "none")."""
     st.markdown("#### Luminex bead lot file — region → specificity")
     hint("Ships with each single-antigen kit lot and belongs to the laboratory "
          "that bought it; it is never bundled here. Needed to read an xPONENT "
          "raw export in ① Data → Luminex raw.")
-    lot_file = st.file_uploader("Bead lot file", type=UPLOAD_TYPES, key="lot_file")
-    if lot_file is None:
-        return None
+    kept = kept_reference("lot", st.file_uploader("Bead lot file", type=UPLOAD_TYPES,
+                                                  key="lot_file"))
+    if not kept:
+        return None, "none"
+    lot_file = kept[0]
     signature = (lot_file.name, lot_file.size)
     if st.session_state.get("_lot_sig") != signature:
         try:
@@ -757,12 +855,12 @@ def bead_lot_reference():
     status, value = st.session_state["bead_map"]
     if status == "error":
         st.error(value)
-        return None
+        return None, "none"
     if not value.specificities:
         st.error("No bead regions and specificities found in the lot file.")
-        return None
+        return None, "none"
     st.success(f"**{len(value.specificities)}** bead regions mapped")
-    return value
+    return value, f"{lot_file.name} ({len(value.specificities)} regions)"
 
 
 @st.cache_resource(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
@@ -782,10 +880,13 @@ def mac_reference() -> None:
          "incomplete, not wrong: a newer code reads as unknown and is flagged.")
     choice = st.radio(
         "NMDP code table", ["none", "download", "upload"], horizontal=True,
+        index=2 * remembered("mac"),
         key="mac_choice",
         format_func={"none": "None", "download": "Latest from NMDP (refreshed daily)",
                      "upload": "Upload numer.v3 (.zip / .txt)"}.get)
     table = None
+    if choice != "upload":
+        reference_hidden("mac")
     if choice == "download":
         # Nothing is fetched until the user asks: the table is large, and a
         # download on every first page view slowed and crashed the hosted app.
@@ -810,8 +911,9 @@ def mac_reference() -> None:
                 st.session_state.pop("_mac_download_failed", None)
                 st.rerun()
     elif choice == "upload":
-        upload = st.file_uploader("numer.v3.zip or numer.v3.txt", type=["zip", "txt"],
-                                  key="mac_file")
+        kept = kept_reference("mac", st.file_uploader(
+            "numer.v3.zip or numer.v3.txt", type=["zip", "txt"], key="mac_file"))
+        upload = kept[0] if kept else None
         if upload is not None:
             signature = (upload.name, upload.size)
             if st.session_state.get("_mac_sig") != signature:
@@ -833,8 +935,27 @@ def mac_reference() -> None:
 with tab_ref:
     st.markdown("### Reference data")
     hint("Files the laboratory keeps and reuses from case to case. They are "
-         "reference files, not patient data. Set them once; the sidebar shows "
-         "what is active.")
+         "reference files, not patient data. They stay in use while this page "
+         "is open, also when you switch a source away and back; a reload or a "
+         "new window starts empty"
+         + (", unless they are remembered on this computer (below)" if DESKTOP
+            else " (the web app keeps nothing on its server)")
+         + ". The sidebar shows what is active.")
+    if DESKTOP:
+        remember = st.checkbox(
+            "Remember these reference files on this computer",
+            value=reference_memory_on(REF_DIR), key="ref_remember")
+        if remember != reference_memory_on(REF_DIR):
+            set_reference_memory(REF_DIR, remember)
+            if remember:
+                for kind in REFERENCE_KINDS:
+                    kept = st.session_state.get(f"_ref_kept_{kind}")
+                    if kept:
+                        save_reference_files(
+                            kind, [(f.name, f.getvalue()) for f in kept], REF_DIR)
+        hint("WMDA, eplet, NMDP and bead-lot files only — never patient files. "
+             "Saved in <span class='mono'>" + html.escape(REF_DIR) + "</span>; "
+             "unticking deletes the saved copies.")
     with st.container(border=True):
         serology_reference()
     with st.container(border=True):
@@ -842,7 +963,7 @@ with tab_ref:
     with st.container(border=True):
         mac_reference()
     with st.container(border=True):
-        bead_map = bead_lot_reference()
+        bead_map, bead_lot_label = bead_lot_reference()
 
 with reference_status:
     st.markdown(
@@ -1538,6 +1659,8 @@ def report_settings() -> list[tuple[str, str]]:
         ("Serology source", serology_source()),
         ("Eplet table", eplet_label if eplet_table else
          "none (eplet mismatch used the illustrative demo table)"),
+        ("NMDP code table", mac_table().label if mac_table() else "none loaded"),
+        ("Bead lot file", bead_lot_label),
     ]
     if demo_inputs:
         rows.append(("Input data", "INCLUDES BUILT-IN EXAMPLE DATA: "

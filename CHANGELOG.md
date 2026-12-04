@@ -35,6 +35,13 @@ version that produced it.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
 
+**Reference files**
+- Uploaded reference files stay in use for the whole session, also when a
+  source is switched away and back.
+- Desktop app: optional "Remember these reference files on this computer"
+  (WMDA, eplet, NMDP, bead lot; never patient files). Unticking deletes them.
+- The crossmatch report also names the NMDP code table and bead lot file.
+
 **Security (pre-release review)**
 - Serology source and NMDP table are kept per session, so on a shared server
   one user's uploaded reference files can no longer change another user's

@@ -102,6 +102,17 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   globals: Streamlit sessions are threads of one process, and a global let
   one user's uploaded files decide another user's crossmatch. The app sets
   both on every run before computing.
+- Reference uploads (WMDA, eplet, NMDP, bead lot) are KEPT for the session
+  (`kept_reference` in app.py): a file_uploader forgets its files when it
+  leaves the screen, so switching a source away and back lost them. The
+  uploader's x clears the kept copy; "Remove" clears a restored one.
+- Desktop only, opt-in ("Remember these reference files on this computer"):
+  those four kinds are saved in a per-user folder (`reference_store_dir`,
+  `save_reference_files`; only `REFERENCE_KINDS`, bare file names) and a new
+  session opens their source on "upload". Unticking deletes the folder. Never
+  patient files, and never on the web app (a hosted server is shared).
+- Crossmatch report settings name the serology source, eplet table, NMDP
+  code table and bead lot file, so a result traces to its reference data.
 - Text from files or the user that reaches `unsafe_allow_html` goes through
   `html.escape`, and into Markdown through `md_safe` (escapes all Markdown
   control characters): a crafted WMDA/lot/eplet file could otherwise run
@@ -194,7 +205,8 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   user, only to pick/confirm the right report in a multi-patient file.
   `identifiers_found` only SEARCHES a page for them and returns found/not
   found. Never read identifiers out of a file, never store, log or display
-  them, and never write uploads to disk — `app.py` works in memory only.
+  them, and never write PATIENT uploads to disk — `app.py` works in memory
+  only (the opt-in desktop copy of reference files is the one exception).
   ONE exception (user request): the TYPING report PDF prints the identifiers
   the user typed, only when they tick "Print the identifiers…". Never in the
   crossmatch export (PDF/XML), a file name, a log or on disk.

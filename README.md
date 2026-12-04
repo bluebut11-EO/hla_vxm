@@ -45,7 +45,9 @@ of the reasoning, and exports a signed-off-ready PDF and XML report.
 
 ## Privacy by design
 
-Uploads are parsed in memory and never written to disk. Patient identifiers
+Patient files are parsed in memory and never written to disk. Reference files
+(WMDA, eplet, NMDP, bead lot) are kept only for the session; the desktop app
+can remember them on your computer if you tick that option. Patient identifiers
 are typed by the user only to confirm that a file belongs to that person; they
 are never read out of a file, stored, logged or put in a crossmatch export.
 The desktop app serves on 127.0.0.1 only. All data in this repository is
