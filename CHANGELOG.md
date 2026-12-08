@@ -36,8 +36,8 @@ version that produced it.
   match grade, GvH / HvG) or solid organ (antigen mismatches), with
   haplotype sharing and an optional eplet comparison — both directions for
   HSCT, also shown in ③ Results → Eplets.
-- The stage tabs (Data, Review, Results, Reports, Reference) stay pinned at
-  the top while the page scrolls.
+- The stage tabs (Data, Review, Results, Reports, Reference) are a larger
+  pill menu that stays pinned at the top while the page scrolls.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
 

@@ -198,8 +198,42 @@ st.markdown("""
   .st-key-stage_tabs, .st-key-stage_tabs > [data-testid="stTabs"],
   .st-key-stage_tabs > [data-testid="stTabs"] > div { background-color: inherit; }
   .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] {
-    position: sticky; top: 3.75rem; z-index: 99; background-color: inherit;
-    border-bottom: 1px solid rgba(128,128,128,.3);
+    position: sticky; top: 3.75rem; z-index: 99;
+    /* opaque theme background, with a faint tint laid over it */
+    background-color: inherit;
+    background-image: linear-gradient(rgba(128,128,128,.07), rgba(128,128,128,.07));
+    display: flex; gap: .45rem; padding: .45rem; margin: .2rem 0 .6rem;
+    border: 1px solid rgba(128,128,128,.22); border-radius: 16px;
+    box-shadow: 0 6px 18px rgba(0,0,0,.07);
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] {
+    flex: 1 1 auto; justify-content: center;
+    padding: .6rem 1.1rem; border-radius: 11px; cursor: pointer;
+    color: inherit; opacity: .72;
+    transition: background-color .15s ease, opacity .15s ease, box-shadow .2s ease;
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p {
+    font-size: 1.22rem !important; font-weight: 650; letter-spacing: -.005em;
+    white-space: nowrap; margin: 0;
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:hover {
+    opacity: 1; background-color: rgba(128,128,128,.14);
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"][aria-selected="true"] {
+    opacity: 1; color: #fff;
+    background: linear-gradient(135deg, #d0465a 0%, #a6233a 100%);
+    box-shadow: 0 4px 14px rgba(178,40,62,.35), inset 0 1px 0 rgba(255,255,255,.22);
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:focus-visible {
+    outline: 2px solid #d0465a; outline-offset: 2px;
+  }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] > .react-aria-SelectionIndicator { display: none; }
+  /* phones: a smaller bar that scrolls sideways instead of cutting tabs off */
+  @media (max-width: 640px) {
+    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] { gap: .3rem; padding: .35rem; border-radius: 13px;
+                      overflow-x: auto; scrollbar-width: none; }
+    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] { flex: 0 0 auto; padding: .45rem .75rem; }
+    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p { font-size: 1.02rem !important; }
   }
 </style>
 """, unsafe_allow_html=True)

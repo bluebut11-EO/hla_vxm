@@ -50,6 +50,10 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   pins THAT tab bar under the header (`position: sticky`); nested tabs
   scroll normally. The transparent elements above it inherit the theme
   background so the bar is opaque in light and dark themes.
+- That bar is styled as a pill menu (larger labels, red gradient on the
+  selected stage; scrolls sideways on phones). Its selectors use the full
+  direct-child chain from `.st-key-stage_tabs`: a descendant selector
+  would also restyle the nested tabs inside each stage.
 - ⚙ Reference data is FILLED FIRST in code though shown last: every other
   stage reads the serology source and tables it sets.
 - Results are recomputed on every change (`run_analysis`); there is no run
