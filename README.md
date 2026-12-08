@@ -39,13 +39,21 @@ of the reasoning, and exports a signed-off-ready PDF and XML report.
 - **Match grade.** Solid organ: HvG antigen mismatches (A/B/DR 0–6). HSCT:
   bidirectional allele match grade (8/8, 10/10, 12/12). Eplet mismatch and an
   antibody-eplet analysis with the lab's HLA Eplet Registry table.
-- **Reports.** Crossmatch report (PDF + XML) and HLA typing report (PDF, with
-  cPRA entered by the user), each stamped with the software version and the
-  reference data used.
+- **Antibody screening.** A multi-sample screening export: positive beads
+  with MFI per sample, a false-positive review of each bead against the
+  panel's eplet pattern (self allele, self eplets, unexplained or single-bead
+  reactivity), and an allele-level DSA review — each reason linked to
+  published references.
+- **Reports.** Crossmatch report (PDF + XML), HLA typing report (PDF, with
+  cPRA entered by the user) and HLA match report (PDF: donor vs recipient
+  typing for HSCT or solid organ, with an optional eplet comparison), each
+  stamped with the software version and the reference data used.
 
 ## Privacy by design
 
-Uploads are parsed in memory and never written to disk. Patient identifiers
+Patient files are parsed in memory and never written to disk. Reference files
+(WMDA, eplet, NMDP, bead lot) are kept only for the session; the desktop app
+can remember them on your computer if you tick that option. Patient identifiers
 are typed by the user only to confirm that a file belongs to that person; they
 are never read out of a file, stored, logged or put in a crossmatch export.
 The desktop app serves on 127.0.0.1 only. All data in this repository is

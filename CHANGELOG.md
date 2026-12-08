@@ -32,8 +32,30 @@ version that produced it.
 **Reports and apps**
 - Crossmatch report (PDF, XML) and HLA typing report (PDF with user-entered
   cPRA); software version and reference data printed on each.
+- HLA match report (PDF): donor vs recipient typing only, for HSCT (allele
+  match grade, GvH / HvG) or solid organ (antigen mismatches), with
+  haplotype sharing and an optional eplet comparison — both directions for
+  HSCT, also shown in ③ Results → Eplets.
+- Antibody screening (⑤): a screening export with many sera lists each
+  sample's positive beads with MFI and reviews every positive bead against
+  the panel's eplet pattern — likely / possible false positive (self allele,
+  self eplets, no consistent eplet, single-bead eplet) or supported — with
+  the reason and published basis. With a donor typing, each DSA is reviewed
+  at allele level. PDF for one or all samples; sample IDs from the file are
+  never shown or exported.
+- 21 published references (PMID and DOI checked) listed in the app and in
+  the screening report.
+- The stage tabs (Data, Review, Results, Reports, Screening, Reference) are
+  a larger pill menu that stays pinned at the top while the page scrolls.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
+
+**Reference files**
+- Uploaded reference files stay in use for the whole session, also when a
+  source is switched away and back.
+- Desktop app: optional "Remember these reference files on this computer"
+  (WMDA, eplet, NMDP, bead lot; never patient files). Unticking deletes them.
+- The crossmatch report also names the NMDP code table and bead lot file.
 
 **Security (pre-release review)**
 - Serology source and NMDP table are kept per session, so on a shared server
