@@ -89,6 +89,24 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     is_mac,
     build_typing_report,
     typing_report_to_pdf,
+    split_samples,
+    find_sample,
+    review_screening,
+    build_screening_report,
+    screening_report_to_pdf,
+    REFERENCES,
+    REFERENCE_TOPICS,
+    FP_LIKELY,
+    FP_POSSIBLE,
+    FP_SUPPORTED,
+    FP_NOT_ASSESSED,
+    DSA_ALLELE,
+    DSA_EPLET,
+    DSA_POSSIBLE,
+    DSA_UNRESOLVED,
+    DSA_QUESTIONABLE,
+    DSA_NOT_EPLET,
+    DSA_NOT_ALLELE,
     wmda_files_from_uploads,
     WMDA_FILES,
     serology_source,
@@ -189,6 +207,22 @@ st.markdown("""
   .stage.ind { border-color:#9a6700; background:#9a670014; color:#9a6700; }
   .st-key-lab_comments textarea { font-family: inherit; font-size: 1rem !important; }
   p.ref { font-size:.88rem; margin:.1rem 0 .5rem; line-height:1.3; }
+  /* screening review: reasons are the point, so they wrap instead of truncating */
+  table.rev { border-collapse: collapse; width: 100%; font-size: .93rem; margin: .2rem 0 .6rem; }
+  table.rev th, table.rev td { border-bottom: 1px solid rgba(128,128,128,.3);
+              padding: .4rem .45rem; text-align: left; vertical-align: top; }
+  table.rev th { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em;
+              opacity: .65; font-weight: 700; }
+  table.rev td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  table.rev td.b { white-space: nowrap; font-weight: 600; }
+  table.rev .basis { font-size: .82rem; opacity: .8; }
+  table.rev .basis a { color: inherit; }
+  .tag { display:inline-block; padding: .08rem .5rem; border-radius: 99px; font-size: .8rem;
+         font-weight: 700; white-space: nowrap; }
+  .tag.likely { background:#b3261e1f; color:#c0392b; }
+  .tag.possible { background:#d9822b24; color:#b36200; }
+  .tag.supported { background:#1e7a461f; color:#1e7a46; }
+  .tag.none { background:rgba(128,128,128,.15); }
   /* Stage tabs (Data · Review · Results · Reports · Reference) stay pinned
      under the header while the page scrolls. Only the bar in the keyed
      container: the nested tabs inside a stage scroll as usual. The elements
@@ -208,12 +242,12 @@ st.markdown("""
   }
   .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] {
     flex: 1 1 auto; justify-content: center;
-    padding: .6rem 1.1rem; border-radius: 11px; cursor: pointer;
+    padding: .55rem .8rem; border-radius: 11px; cursor: pointer;
     color: inherit; opacity: .72;
     transition: background-color .15s ease, opacity .15s ease, box-shadow .2s ease;
   }
   .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p {
-    font-size: 1.22rem !important; font-weight: 650; letter-spacing: -.005em;
+    font-size: 1.15rem !important; font-weight: 650; letter-spacing: -.005em;
     white-space: nowrap; margin: 0;
   }
   .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:hover {
@@ -771,16 +805,16 @@ def kept_reference(kind: str, uploaded) -> list[StoredFile]:
 # ===========================================================================
 # Layout: a status strip, then one tab per stage of the work.
 #   ① Data  →  ② Review  →  ③ Results  →  ④ Interpretation & export
-#   ⚙ Reference data (IMGT release, eplet table, bead lot) is filled FIRST in
+#   ⚙ Reference (IMGT release, eplet table, bead lot) is filled FIRST in
 #   code, although it is shown last, because every other stage reads it.
 # ===========================================================================
 status_strip = st.container()
 # The keyed container lets the CSS above pin THIS tab bar (not the nested
 # ones) to the top of the window while the page scrolls.
 with st.container(key="stage_tabs"):
-    tab_data, tab_review, tab_results, tab_report, tab_ref = st.tabs(
-        ["①  Data", "②  Review", "③  Results", "④  Reports & export",
-         "⚙  Reference data"])
+    tab_data, tab_review, tab_results, tab_report, tab_screen, tab_ref = st.tabs(
+        ["①  Data", "②  Review", "③  Results", "④  Reports",
+         "⑤  Antibody screening", "⚙  Reference"])
 
 
 # --- ⚙ reference data ---------------------------------------------------------
@@ -1026,7 +1060,7 @@ with reference_status:
         f'<p class="ref"><b>Bead lot</b><br>'
         f'{f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
         unsafe_allow_html=True)
-    st.caption("Change these in the ⚙ Reference data tab.")
+    st.caption("Change these in the ⚙ Reference tab.")
 
 
 # --- ① data ---------------------------------------------------------------------
@@ -1101,11 +1135,11 @@ def antibody_file_tab() -> None:
 def luminex_raw_tab() -> None:
     st.markdown("### Luminex raw export")
     hint("An xPONENT export carries bead regions and fluorescence, no HLA. The "
-         "kit's lot file (⚙ Reference data) names each region. Normalisation and "
+         "kit's lot file (⚙ Reference) names each region. Normalisation and "
          "cutoff follow your laboratory SOP and the lot IFU; the defaults here are "
          "illustrative.")
     if bead_map is None:
-        st.info("First load the kit's **bead lot file** in the ⚙ Reference data tab.")
+        st.info("First load the kit's **bead lot file** in the ⚙ Reference tab.")
     raw_file = st.file_uploader("xPONENT raw CSV", type=["csv", "txt"], key="raw_file")
     if not (raw_file and bead_map):
         return
@@ -1268,7 +1302,7 @@ def groups_section() -> None:
         return
     if mac_table() is None and any(is_mac(r["Typing"]) for r in rows):
         st.warning("NMDP codes found, but no code table is loaded — choose one in "
-                   "⚙ Reference data.")
+                   "⚙ Reference.")
     show_all = st.toggle("Show every typing (off: NMDP codes and ambiguous entries only)",
                          key="gp_show_all")
     shown = rows if show_all else [r for r in rows if r["Ambiguous"] or
@@ -1431,6 +1465,10 @@ def run_analysis() -> tuple[Analysis | None, str]:
 analysis, waiting_for = run_analysis()
 demo_inputs = [label for key, (label, default) in DEMO_INPUTS.items()
                if st.session_state.get(key) == default]
+# Inputs handed over from the synthetic screening example are example data too.
+demo_inputs += [f"{DEMO_INPUTS[key][0]} (screening example)"
+                for key, value in st.session_state.get("_screen_example_inputs", {}).items()
+                if value and st.session_state.get(key) == value]
 
 
 # --- status strip: where the case stands, at a glance ------------------------------
@@ -1652,7 +1690,7 @@ def match_report_panel(a: Analysis, where: str) -> None:
     except RuntimeError as exc:
         st.error(str(exc))
     if where == "results":
-        st.caption("Comments for this report: ④ Reports & export → Match report.")
+        st.caption("Comments for this report: ④ Reports → Match report.")
 
 
 def eplet_section(a: Analysis) -> None:
@@ -1691,10 +1729,10 @@ def eplet_section(a: Analysis) -> None:
             st.warning("No eplet data — affected loci are indeterminate: "
                        + md_safe(", ".join(a.eplets.unmapped_alleles)))
     if a.eplets is not None:
-        table_note = ("the laboratory's eplet table (⚙ Reference data)" if eplet_table
+        table_note = ("the laboratory's eplet table (⚙ Reference)" if eplet_table
                       and not eplet_label.startswith("illustrative")
                       else "the built-in ILLUSTRATIVE demo table — load the lab's "
-                           "table in ⚙ Reference data")
+                           "table in ⚙ Reference")
         hint("A donor eplet counts as a mismatch only if the recipient carries it on "
              f"none of their own same-class alleles. Eplets from {table_note}. "
              "The risk cut-offs are illustrative, not locally validated.")
@@ -1702,7 +1740,7 @@ def eplet_section(a: Analysis) -> None:
     st.markdown("#### Antibody epitope (eplet) analysis")
     ea = a.antibody_eplets
     if not eplet_table:
-        st.info("Choose an eplet table in ⚙ Reference data to analyse which eplets "
+        st.info("Choose an eplet table in ⚙ Reference to analyse which eplets "
                 "the positive beads share.")
         return
     if ea is None:
@@ -1781,7 +1819,7 @@ with tab_results:
             match_section(analysis)
         with r4:
             eplet_section(analysis)
-        hint("Next: <b>④ Reports & export</b> — review the interpretation, "
+        hint("Next: <b>④ Reports</b> — review the interpretation, "
              "add comments, download PDF / XML.")
 
 
@@ -1980,3 +2018,353 @@ with tab_report:
             match_section(analysis, panel_where="report")
     with sub_typing:
         typing_report_tab()
+
+
+# --- ⑤ antibody screening (a menu of its own, beside the crossmatch) ----------
+
+# SYNTHETIC example: invented sample IDs and MFIs, alleles chosen so the
+# illustrative demo eplet table covers them. Not a patient.
+SCREEN_EXAMPLE = """Sample ID,Specificity,MFI
+DEMO-S1,A1 (A*01:01),4100
+,A11 (A*11:01),3600
+,A23 (A*23:01),9500
+,A24 (A*24:02),8800
+,A32 (A*32:01),6200
+,A2 (A*02:01),400
+,B51 (B*51:01),5100
+,B57 (B*57:01),7000
+,B44 (B*44:02),800
+,B7 (B*07:02),700
+,B62 (B*15:01),3900
+,Cw7 (C*07:01),3200
+,Cw7 (C*07:02),500
+,DR4 (DRB1*04:01),8000
+,DR1 (DRB1*01:01),6500
+,DR7 (DRB1*07:01),5500
+,DR11 (DRB1*11:01),300
+,DR13 (DRB1*13:01),200
+,DR17 (DRB1*03:01),150
+,DR15 (DRB1*15:01),100
+,DQ2 (DQB1*02:01),250
+,DQ7 (DQB1*03:01),4200
+,DQ6 (DQB1*06:02),300
+DEMO-S2,A2 (A*02:01),11000
+,A23 (A*23:01),400
+,A24 (A*24:02),350
+,B44 (B*44:02),7500
+,B57 (B*57:01),6800
+,B7 (B*07:02),500
+,DR7 (DRB1*07:01),300
+,DQ2 (DQB1*02:01),5200
+,DQ7 (DQB1*03:01),200
+,DQ6 (DQB1*06:02),250
+DEMO-S3,A2 (A*02:01),600
+,B7 (B*07:02),900
+,DR7 (DRB1*07:01),400
+"""
+SCREEN_EXAMPLE_RECIPIENT = "A*01:01\nA*03:01\nB*08:01\nB*35:01\nDRB1*03:01\nDRB1*15:01"
+SCREEN_EXAMPLE_DONOR = ("A*24:02\nA*02:01\nB*57:01\nB*44:02\nC*07:01\nDRB1*04:01\n"
+                        "DQB1*03:01")
+VERDICT_TAG = {FP_LIKELY: "likely", FP_POSSIBLE: "possible", FP_SUPPORTED: "supported",
+               FP_NOT_ASSESSED: "none"}
+# DSA colours: red = a DSA stands, amber = open, green = the DSA does not hold.
+DSA_TAG = {DSA_ALLELE: "likely", DSA_EPLET: "likely", DSA_POSSIBLE: "possible",
+           DSA_UNRESOLVED: "possible", DSA_QUESTIONABLE: "possible",
+           DSA_NOT_EPLET: "supported", DSA_NOT_ALLELE: "supported"}
+
+
+def review_table(columns: list[str], rows: list[list[str]]) -> None:
+    """Rows of ALREADY-ESCAPED html cells as a wrapping table."""
+    head = "".join(f"<th>{c}</th>" for c in columns)
+    body = "".join("<tr>" + "".join(row) + "</tr>" for row in rows)
+    st.markdown(f'<div class="hla-wrap"><table class="rev"><tr>{head}</tr>{body}'
+                "</table></div>", unsafe_allow_html=True)
+
+
+def basis_links(keys: list[str]) -> str:
+    return ", ".join(f'<a href="{html.escape(REFERENCES[k].url)}" target="_blank" '
+                     f'rel="noopener">{html.escape(REFERENCES[k].short)}</a>'
+                     for k in keys) or "—"
+
+
+def review_row(label: str, mfi, tag: str, verdict: str, reasons: list[str],
+               refs: list[str], extra: list[str] = ()) -> list[str]:
+    esc = html.escape
+    return ([f'<td class="b">{esc(c)}</td>' for c in extra]
+            + [f'<td class="b">{esc(label)}</td>', f'<td class="n">{esc(str(mfi))}</td>',
+               f'<td><span class="tag {tag}">{esc(verdict)}</span></td>',
+               f'<td>{esc(" ".join(reasons) or "—")}'
+               f'<div class="basis">{basis_links(refs)}</div></td>'])
+
+
+def _forget_screen_typings() -> None:
+    """A new file is new patients: no typing may carry over by sample number."""
+    for key in [k for k in st.session_state
+                if str(k).startswith(("screen_rec_", "screen_don_"))]:
+        del st.session_state[key]
+    st.session_state.pop("_screen_find_applied", None)
+
+
+def load_screen_example() -> None:
+    _forget_screen_typings()
+    st.session_state["screen"] = ("ok", split_samples(sniff_rows(SCREEN_EXAMPLE)))
+    st.session_state["_screen_sig"] = "example"
+    st.session_state["screen_rec_1"] = SCREEN_EXAMPLE_RECIPIENT
+    st.session_state["screen_don_1"] = SCREEN_EXAMPLE_DONOR
+
+
+def screening_file() -> None:
+    upload = st.file_uploader(
+        "Screening export — single antigen bead results of one or many samples, "
+        "negatives included (CSV, Excel or PDF)", type=UPLOAD_TYPES, key="screen_file")
+    if upload is not None:
+        signature = (upload.name, upload.size)
+        if st.session_state.get("_screen_sig") != signature:
+            _forget_screen_typings()
+            try:
+                st.session_state["screen"] = ("ok", split_samples(read_rows(upload)))
+            except ValueError as exc:
+                st.session_state["screen"] = ("error", str(exc))
+            except Exception as exc:  # noqa: BLE001 — show the user any parser fault
+                st.session_state["screen"] = ("error", f"Could not read the file: {exc}")
+            st.session_state["_screen_sig"] = signature
+    elif st.session_state.get("_screen_sig") not in (None, "example"):
+        # The uploader's x: the file's data goes with it.
+        _forget_screen_typings()
+        st.session_state.pop("screen", None)
+        st.session_state.pop("_screen_sig", None)
+    left, right, _ = st.columns([2, 1, 3])
+    left.button("Load the synthetic example (3 samples)", on_click=load_screen_example,
+                key="screen_example")
+    if st.session_state.get("screen") and right.button("Clear", key="screen_clear"):
+        _forget_screen_typings()
+        st.session_state.pop("screen", None)
+        st.session_state.pop("_screen_sig", None)
+        st.rerun()
+
+
+def references_panel(keys: list[str] | None = None) -> None:
+    """The published basis, grouped by topic, with DOI links."""
+    shown = [REFERENCES[k] for k in keys] if keys else list(REFERENCES.values())
+    for topic in REFERENCE_TOPICS:
+        items = [r for r in shown if r.topic == topic]
+        if not items:
+            continue
+        st.markdown(f"**{topic}**")
+        for r in items:
+            st.markdown(f'<p class="ref">{html.escape(r.citation)} '
+                        f'<a href="{html.escape(r.url)}" target="_blank" '
+                        f'rel="noopener">doi:{html.escape(r.doi)}</a> · PMID {r.pmid}'
+                        f'<br><span class="hint">Used for: {html.escape(r.supports)}'
+                        f'</span></p>', unsafe_allow_html=True)
+
+
+def use_screen_sample(sample, recipient: list[str], donor: list[str]) -> None:
+    """Hand one sample (and its typings) to the crossmatch workflow."""
+    chosen = sample.panel.antibodies if not import_positives_only \
+        else sample.positives(mfi_cutoff)
+    converted, _ = antibodies_for_crossmatch(AntibodyImport(antibodies=chosen))
+    st.session_state["panel"] = sample.panel
+    loaded = {"antibody_text": "\n".join(f"{a.specificity},{a.mfi}" for a in converted)}
+    if recipient:
+        loaded["recipient_text"] = "\n".join(recipient)
+    if donor:
+        loaded["donor_text"] = "\n".join(donor)
+    st.session_state.update(loaded)
+    st.session_state["_screen_example_inputs"] = (
+        loaded if st.session_state.get("_screen_sig") == "example" else {})
+    for other, (_, default) in DEMO_INPUTS.items():
+        if other not in loaded and st.session_state.get(other) == default:
+            st.session_state[other] = ""
+    st.session_state["_screen_flash"] = (
+        f"{sample.name} loaded into ② Review"
+        + (" with its typings" if recipient or donor else "") + ".")
+
+
+def copy_typing(target: str, source: str) -> None:
+    st.session_state[target] = st.session_state.get(source, "")
+
+
+def screening_tab() -> None:
+    st.markdown("### Antibody screening review")
+    hint("A screening export with one or many sera. Each sample's positive beads "
+         "are listed with their MFI, then every positive bead is reviewed against "
+         "the eplet pattern of the whole panel: <b>likely false positive</b> (the "
+         "patient's own allele, or only self eplets) and <b>possible false "
+         "positive</b> (no eplet consistent with the panel explains it, or one "
+         "seen on that bead alone), each with its reason and published basis. "
+         "With a donor typing, every DSA is reviewed at allele level.")
+    screening_file()
+    state = st.session_state.get("screen")
+    if not state:
+        with st.expander(f"Published basis — {len(REFERENCES)} references"):
+            references_panel()
+        return
+    if state[0] == "error":
+        st.error(state[1])
+        return
+    imported = state[1]
+    if not imported.samples:
+        st.error("No specificity and MFI columns found. Check the file layout.")
+        return
+    example = st.session_state.get("_screen_sig") == "example"
+    if example:
+        st.warning("Built-in **synthetic example** — not a patient.")
+    if not eplet_table:
+        st.info("No eplet table: only the self-allele check can run. Choose one in "
+                "⚙ Reference (the illustrative demo table works with the "
+                "example).")
+    elif eplet_label.startswith("illustrative"):
+        st.warning("Eplets from the illustrative demo table — not for a patient.")
+
+    reviews = {s.number: review_screening(
+        s, mfi_cutoff, recipient_alleles=entries(f"screen_rec_{s.number}"),
+        donor_alleles=entries(f"screen_don_{s.number}"),
+        eplet_table=eplet_table or None, eplet_source=eplet_label)
+        for s in imported.samples}
+
+    st.markdown(f"#### {len(imported.samples)} sample(s) — positive at MFI ≥ "
+                f"{mfi_cutoff}")
+    rows = []
+    for s in imported.samples:
+        positives, review = s.positives(mfi_cutoff), reviews[s.number]
+        rows.append({
+            "Sample": s.name, "Positive": len(positives),
+            "Strongest MFI": positives[0].mfi if positives else None,
+            "Positive beads (MFI)": ", ".join(f"{a.label} {a.mfi}" for a in positives)
+            or "none",
+            "Likely FP": review.count(FP_LIKELY),
+            "Possible FP": review.count(FP_POSSIBLE),
+            "Typing entered": "✓" if review.recipient_typed else "",
+        })
+    st.dataframe(rows, width="stretch", hide_index=True,
+                 height=min(38 + 35 * len(rows), 420))
+    st.caption(("Samples are numbered in file order. " if imported.by_sample_column else
+                "No sample column found: the file is read as one sample. ")
+               + "Sample IDs from the file are never shown or exported — type one "
+                 "below to find its number.")
+
+    find_col, pick_col = st.columns([1, 2])
+    typed = find_col.text_input("Find a sample by its ID", key="screen_find",
+                                placeholder="as written in the file")
+    match = find_sample(imported, typed) if typed.strip() else None
+    if typed.strip():
+        if match is None:
+            find_col.caption("Not in this file.")
+        else:
+            find_col.caption(f"That ID is **{match.name}**.")
+            if st.session_state.get("_screen_find_applied") != typed:
+                st.session_state["screen_pick"] = match.number
+                st.session_state["_screen_find_applied"] = typed
+    numbers = [s.number for s in imported.samples]
+    if st.session_state.get("screen_pick") not in numbers:
+        st.session_state["screen_pick"] = numbers[0]
+    number = pick_col.selectbox(
+        "Sample to review", numbers, key="screen_pick",
+        format_func=lambda n: f"Sample {n} — {len(imported.samples[n - 1].positives(mfi_cutoff))} positive")
+    sample, review = imported.samples[number - 1], reviews[number]
+
+    st.markdown(f"#### {sample.name}")
+    metrics = st.columns(5 if review.donor_typed else 4)
+    metrics[0].metric("Positive beads", len(review.beads))
+    metrics[1].metric("Likely false positive", review.count(FP_LIKELY))
+    metrics[2].metric("Possible false positive", review.count(FP_POSSIBLE))
+    metrics[3].metric("Supported by eplets", review.count(FP_SUPPORTED))
+    if review.donor_typed:
+        metrics[4].metric("DSA to review", len(review.dsa))
+
+    st.markdown("##### Typings for this sample")
+    rec_col, don_col = st.columns(2, gap="large")
+    with rec_col:
+        st.text_area("Patient's HLA typing (one per line)", key=f"screen_rec_{number}",
+                     height=120, placeholder="A*01:01\nA*03:01\n…",
+                     help="Needed for the self-allele and self-eplet checks.")
+        st.button("Copy the recipient typing from ② Review", key=f"screen_cr_{number}",
+                  on_click=copy_typing, args=(f"screen_rec_{number}", "recipient_text"))
+    with don_col:
+        st.text_area("Donor's HLA typing — optional, for the DSA review",
+                     key=f"screen_don_{number}", height=120,
+                     help="2-field alleles allow the allele-level DSA review.")
+        st.button("Copy the donor typing from ② Review", key=f"screen_cd_{number}",
+                  on_click=copy_typing, args=(f"screen_don_{number}", "donor_text"))
+    use_col, note_col = st.columns([1, 2])
+    use_col.button("Use this sample for the crossmatch →", key=f"screen_use_{number}",
+                   type="primary", on_click=use_screen_sample,
+                   args=(sample, entries(f"screen_rec_{number}"),
+                         entries(f"screen_don_{number}")))
+    flash = st.session_state.pop("_screen_flash", None)
+    if flash:
+        note_col.success(flash)
+    else:
+        note_col.caption("Loads this sample's full bead panel and the typings above "
+                         "into ② Review. Typings typed here stay with this file only; "
+                         "loading another file clears them.")
+    left = st.container()
+    with left:
+        st.markdown("##### Positive beads — false-positive review")
+        if review.beads:
+            review_table(["Bead", "MFI", "Review", "Reason and published basis"], [
+                review_row(f"{b.label} · {b.hla_class}", b.mfi, VERDICT_TAG[b.verdict],
+                           b.verdict, b.reasons, b.refs) for b in review.beads])
+        else:
+            st.info(f"No bead at or above MFI {mfi_cutoff}.")
+        if review.donor_typed:
+            st.markdown("##### Donor-specific antibodies — allele-level review")
+            if review.dsa:
+                review_table(["Donor", "Antibody", "MFI", "Review", "Reason and published basis"], [
+                    review_row(d.antibody, d.mfi or "—", DSA_TAG[d.verdict], d.verdict,
+                               d.reasons, d.refs, extra=[d.donor_entry])
+                    for d in review.dsa])
+            else:
+                st.success("No antibody at or above the cutoff meets the donor.")
+            if review.unmapped_donor:
+                st.caption("Donor entries without serology (not compared): "
+                           + md_safe(", ".join(review.unmapped_donor)))
+        for note in review.notes:
+            st.caption(note)
+        if sample.panel.skipped:
+            with st.expander(f"{len(sample.panel.skipped)} rows not read"):
+                st.dataframe([{"Row": r.source_row, "Reason": r.reason}
+                              for r in sample.panel.skipped],
+                             width="stretch", hide_index=True)
+        hint("A lead for review, not a call: confirm with "
+             "acid-treated beads or iBeads, a second vendor, adsorption or a "
+             "cell-based crossmatch under the laboratory's SOP.")
+
+    st.markdown("##### Screening report")
+    st.text_area("Comments for the screening report", key="screen_comments", height=80,
+                 placeholder="Reviewer's comments — no patient identifiers")
+    settings = [("Software", _engine.SOFTWARE), ("MFI cutoff", str(mfi_cutoff)),
+                ("Eplet table", eplet_label if eplet_table else "none"),
+                ("Serology source", serology_source()),
+                ("Sample IDs", "not included; samples numbered in file order")]
+    if example:
+        settings.append(("Input data", "BUILT-IN SYNTHETIC EXAMPLE"))
+    stamp_now = build_screening_report([], settings=settings).generated
+    stamp = stamp_now[:16].replace("-", "").replace(":", "").replace("T", "_")
+    one, every, _ = st.columns([1, 1, 2])
+    try:
+        one.download_button(
+            f"⬇  {sample.name} (PDF)", screening_report_to_pdf(build_screening_report(
+                [review], settings=settings,
+                comments=st.session_state.get("screen_comments", ""))),
+            file_name=f"hla_screening_sample{number}_{stamp}.pdf",
+            mime="application/pdf", type="primary", key="screen_pdf_one")
+        every.download_button(
+            f"⬇  All {len(imported.samples)} samples (PDF)",
+            screening_report_to_pdf(build_screening_report(
+                list(reviews.values()), settings=settings,
+                comments=st.session_state.get("screen_comments", ""))),
+            file_name=f"hla_screening_all_{stamp}.pdf", mime="application/pdf",
+            key="screen_pdf_all")
+    except RuntimeError as exc:
+        st.error(str(exc))
+    with st.expander(f"Published basis — {len(review.cited)} references cited for "
+                     f"{sample.name} (all {len(REFERENCES)} below)"):
+        references_panel(review.cited)
+        st.markdown("---")
+        references_panel([k for k in REFERENCES if k not in review.cited])
+
+
+with tab_screen:
+    screening_tab()

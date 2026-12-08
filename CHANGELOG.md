@@ -36,8 +36,17 @@ version that produced it.
   match grade, GvH / HvG) or solid organ (antigen mismatches), with
   haplotype sharing and an optional eplet comparison — both directions for
   HSCT, also shown in ③ Results → Eplets.
-- The stage tabs (Data, Review, Results, Reports, Reference) are a larger
-  pill menu that stays pinned at the top while the page scrolls.
+- Antibody screening (⑤): a screening export with many sera lists each
+  sample's positive beads with MFI and reviews every positive bead against
+  the panel's eplet pattern — likely / possible false positive (self allele,
+  self eplets, no consistent eplet, single-bead eplet) or supported — with
+  the reason and published basis. With a donor typing, each DSA is reviewed
+  at allele level. PDF for one or all samples; sample IDs from the file are
+  never shown or exported.
+- 21 published references (PMID and DOI checked) listed in the app and in
+  the screening report.
+- The stage tabs (Data, Review, Results, Reports, Screening, Reference) are
+  a larger pill menu that stays pinned at the top while the page scrolls.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
 

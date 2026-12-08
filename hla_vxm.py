@@ -3882,6 +3882,697 @@ def match_report_to_pdf(report: HlaMatchReport) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# 4d. Antibody screening: many samples, false-positive review, DSA review
+# ---------------------------------------------------------------------------
+#
+# A screening export holds the single antigen bead (SAB) panel of many sera.
+# For each sample this section lists the positive beads, then asks of each
+# one whether the reactivity behaves like an alloantibody:
+#
+#   LIKELY false positive   the bead is the patient's OWN allele, or every
+#                           eplet on it is also on the patient's own alleles
+#                           (self eplets do not elicit alloantibodies).
+#   POSSIBLE false positive no eplet consistent with the panel explains the
+#                           bead, or only an eplet seen on that bead alone.
+#   SUPPORTED               an eplet shared with other positive beads, and on
+#                           no negative bead, explains it.
+#
+# Both false-positive patterns are what denatured / cryptic HLA on the beads
+# produces (see REFERENCES). They are LEADS for review, not calls: the
+# confirmation is a laboratory one (acid-treated beads or iBeads, a second
+# vendor, adsorption, a cell-based crossmatch).
+#
+# With a donor typing each DSA is then checked at allele level: the bead of
+# the donor's own allele, else the eplets that explain the positive beads.
+#
+# PRIVACY. A multi-sample file names each sample (often an MRN or accession
+# number). The sample cell is kept in memory only to match an ID the user
+# TYPES; it is never shown, exported, logged or written anywhere. Samples are
+# shown as "Sample 1..n" in file order, and that column is blanked before
+# the rows are parsed, so no skipped-row text can carry it either.
+
+
+@dataclass(frozen=True)
+class Reference:
+    key: str
+    citation: str
+    doi: str
+    pmid: str
+    topic: str
+    supports: str        # what this app uses it for, in one line
+
+    @property
+    def url(self) -> str:
+        return f"https://doi.org/{self.doi}"
+
+    @property
+    def short(self) -> str:
+        """'Grenzi 2013' — first author's surname and the year."""
+        year = re.search(r"\. (\d{4});", self.citation)
+        return f"{self.citation.split(' ')[0]} {year.group(1) if year else ''}".strip()
+
+
+# Published references, each checked against PubMed (PMID and DOI).
+REFERENCES: dict[str, Reference] = {r.key: r for r in (
+    Reference("tait2013", "Tait BD, Süsal C, Gebel HM, et al. Consensus guidelines on the "
+              "testing and clinical management issues associated with HLA and non-HLA "
+              "antibodies in transplantation. Transplantation. 2013;95(1):19-47.",
+              "10.1097/TP.0b013e31827a19cc", "23238534", "Guidelines",
+              "SAB testing, technical limits and DSA interpretation."),
+    Reference("star2017", "Tambur AR, Campbell P, Claas FH, et al. Sensitization in "
+              "Transplantation: Assessment of Risk (STAR) 2017 Working Group Meeting "
+              "Report. Am J Transplant. 2018;18(7):1604-1614.",
+              "10.1111/ajt.14752", "29603613", "Guidelines",
+              "Definitions of HLA antibody testing and DSA risk assessment."),
+    Reference("star2019", "Tambur AR, Campbell P, Chong AS, et al. Sensitization in "
+              "transplantation: Assessment of risk (STAR) 2019 Working Group Meeting "
+              "Report. Am J Transplant. 2020;20(10):2652-2668.",
+              "10.1111/ajt.15937", "32342639", "Guidelines",
+              "Antibody attributes, molecular mismatch and epitope-level assessment."),
+    Reference("tambur2009", "Tambur AR, Ramon DS, Kaufman DB, et al. Perception versus "
+              "reality?: Virtual crossmatch--how to overcome some of the technical and "
+              "logistic limitations. Am J Transplant. 2009;9(8):1886-93.",
+              "10.1111/j.1600-6143.2009.02724.x", "19563341", "Guidelines",
+              "Virtual crossmatch performance and its caveats."),
+    Reference("duq2002", "Duquesnoy RJ. HLAMatchmaker: a molecularly based algorithm for "
+              "histocompatibility determination. I. Description of the algorithm. Hum "
+              "Immunol. 2002;63(5):339-52.",
+              "10.1016/s0198-8859(02)00382-8", "11975978", "Epitopes and eplets",
+              "Self configurations are not immunogenic: the basis of the self-eplet rule."),
+    Reference("duq2014", "Duquesnoy RJ, Marrari M, Mulder A, et al. First report on the "
+              "antibody verification of HLA-ABC epitopes recorded in the website-based "
+              "HLA Epitope Registry. Tissue Antigens. 2014;83(6):391-400.",
+              "10.1111/tan.12341", "24828056", "Epitopes and eplets",
+              "Antibody-verified eplets (HLA Eplet Registry)."),
+    Reference("elawar2007", "El-Awar N, Lee JH, Tarsitani C, et al. HLA class I epitopes: "
+              "recognition of binding sites by mAbs or eluted alloantibody confirmed with "
+              "single recombinant antigens. Hum Immunol. 2007;68(3):170-80.",
+              "10.1016/j.humimm.2006.11.006", "17349872", "Epitopes and eplets",
+              "Shared-epitope reactivity patterns on single antigen beads."),
+    Reference("kramer2019", "Kramer CSM, Israeli M, Mulder A, et al. The long and winding "
+              "road towards epitope matching in clinical transplantation. Transpl Int. "
+              "2019;32(1):16-24.",
+              "10.1111/tri.13362", "30341790", "Epitopes and eplets",
+              "Limits of eplet definitions: unexpected reactivity still occurs."),
+    Reference("mccaughan2019", "McCaughan J, Xu Q, Tinckam K. Detecting donor-specific "
+              "antibodies: the importance of sorting the wheat from the chaff. "
+              "Hepatobiliary Surg Nutr. 2019;8(1):37-52.",
+              "10.21037/hbsn.2019.01.01", "30881964", "False-positive reactivity",
+              "Denatured antigen as the main source of false-positive SAB reactivity."),
+    Reference("grenzi2013", "Grenzi PC, de Marco R, Silva RZR, et al. Antibodies against "
+              "denatured HLA class II molecules detected in luminex-single antigen assay. "
+              "Hum Immunol. 2013;74(10):1300-3.",
+              "10.1016/j.humimm.2013.06.035", "23831256", "False-positive reactivity",
+              "Denatured class II pattern, often against the patient's SELF alleles."),
+    Reference("devriese2023", "Devriese M, Usureau C, Lion J, et al. Assessing the "
+              "allogenic realness of the Cw1/12/15 pattern occurring in the LABScreen "
+              "single antigen assay. HLA. 2023;102(2):157-167.",
+              "10.1111/tan.15025", "37067656", "False-positive reactivity",
+              "A pattern no Registry eplet explains, sometimes on self HLA: false positive."),
+    Reference("oaks2014", "Oaks M, Michel K, Sulemanjee NZ, et al. Practical value of "
+              "identifying antibodies to cryptic HLA epitopes in cardiac transplantation. "
+              "J Heart Lung Transplant. 2014;33(7):713-20.",
+              "10.1016/j.healun.2014.02.013", "24661683", "False-positive reactivity",
+              "Antibodies to cryptic HLA: false-positive vXM; iBeads to confirm."),
+    Reference("jacob2011", "Jacob EK, De Goey SR, Gandhi MJ. Positive virtual crossmatch "
+              "with negative flow crossmatch results in two cases. Transpl Immunol. "
+              "2011;25(1):77-81.",
+              "10.1016/j.trim.2011.05.007", "21641997", "False-positive reactivity",
+              "Antibody to denatured B*44 on the bead, not on donor cells."),
+    Reference("otten2013", "Otten HG, Verhaar MC, Borst HP, et al. The significance of "
+              "pretransplant donor-specific antibodies reactive with intact or denatured "
+              "human leucocyte antigen in kidney transplantation. Clin Exp Immunol. "
+              "2013;173(3):536-43.",
+              "10.1111/cei.12127", "23627692", "False-positive reactivity",
+              "DSA to denatured HLA only was not associated with graft loss."),
+    Reference("visentin2015", "Visentin J, Marroc M, Guidicelli G, et al. Clinical impact "
+              "of preformed donor-specific denatured class I HLA antibodies after kidney "
+              "transplantation. Clin Transplant. 2015;29(5):393-402.",
+              "10.1111/ctr.12529", "25683727", "False-positive reactivity",
+              "Denatured-HLA DSA appeared clinically irrelevant."),
+    Reference("jucaud2017", "Jucaud V, Ravindranath MH, Terasaki PI. Conformational "
+              "variants of the individual HLA-I antigens on Luminex single antigen beads "
+              "used in monitoring HLA antibodies: problems and solutions. Transplantation. "
+              "2017;101(4):764-777.",
+              "10.1097/TP.0000000000001420", "27495776", "False-positive reactivity",
+              "Conformational (denatured) HLA variants on class I beads."),
+    Reference("morales2008", "Morales-Buenrostro LE, Terasaki PI, Marino-Vázquez LA, et "
+              "al. \"Natural\" human leukocyte antigen antibodies found in "
+              "nonalloimmunized healthy males. Transplantation. 2008;86(8):1111-5.",
+              "10.1097/TP.0b013e318186d87b", "18946350", "False-positive reactivity",
+              "HLA antibodies without alloimmunisation (cross-reactive 'natural' antibodies)."),
+    Reference("lim2024", "Lim Z, Taverniti A, Downing J, et al. Clinical applicability of "
+              "2-field high-resolution and extended HLA-allele typing in deceased donor "
+              "kidney allocation. HLA. 2024;104(6):e15784.",
+              "10.1111/tan.15784", "39637319", "Allele-level DSA",
+              "Low-resolution donor typing misassigned allele-specific DSA."),
+    Reference("du2026", "Du A, Ishaq W, Flores DA, et al. Allele-specific HLA-B39 antibody "
+              "reactivity in a highly-sensitized kidney transplant candidate. Hum Immunol. "
+              "2026;87(1):111630.",
+              "10.1016/j.humimm.2025.111630", "41371041", "Allele-level DSA",
+              "An allele-specific antibody: same antigen, different alleles, no DSA."),
+    Reference("schnaidt2011", "Schnaidt M, Weinstock C, Jurisic M, et al. HLA antibody "
+              "specification using single-antigen beads--a technical solution for the "
+              "prozone effect. Transplantation. 2011;92(5):510-5.",
+              "10.1097/TP.0b013e31822872dd", "21869744", "Assay limits",
+              "Prozone: a falsely negative bead can make an eplet look inconsistent."),
+    Reference("tambur2015", "Tambur AR, Herrera ND, Haarberg KM, et al. Assessing antibody "
+              "strength: comparison of MFI, C1q, and titer information. Am J Transplant. "
+              "2015;15(9):2421-30.",
+              "10.1111/ajt.13295", "25930984", "Assay limits",
+              "MFI is not antibody strength; titration and C1q compared."),
+)}
+REFERENCE_TOPICS = ("Guidelines", "Epitopes and eplets", "False-positive reactivity",
+                    "Allele-level DSA", "Assay limits")
+# Always listed in a screening report, whatever the findings.
+CORE_REFERENCES = ("tait2013", "star2017", "star2019", "schnaidt2011")
+
+SAMPLE_HEADERS = ("sample id", "sample", "sampleid", "sample name", "sample no",
+                  "sample number", "specimen", "specimen id", "accession",
+                  "accession no", "serum", "serum id", "patient id", "patient")
+
+FP_LIKELY = "likely false positive"
+FP_POSSIBLE = "possible false positive"
+FP_SUPPORTED = "supported by eplets"
+FP_NOT_ASSESSED = "not assessed"
+_VERDICT_ORDER = (FP_LIKELY, FP_POSSIBLE, FP_NOT_ASSESSED, FP_SUPPORTED)
+
+DSA_ALLELE = "DSA (allele level)"
+DSA_EPLET = "DSA (eplet supported)"
+DSA_QUESTIONABLE = "questionable DSA"
+DSA_NOT_ALLELE = "not DSA at allele level"
+DSA_NOT_EPLET = "not supported by eplets"
+DSA_UNRESOLVED = "serologic DSA, unresolved"
+DSA_POSSIBLE = "possible DSA (shared eplet)"
+_DSA_ORDER = (DSA_ALLELE, DSA_EPLET, DSA_POSSIBLE, DSA_UNRESOLVED, DSA_QUESTIONABLE,
+              DSA_NOT_EPLET, DSA_NOT_ALLELE)
+
+SCREENING_DISCLAIMER = (
+    "Interpretation aid for review by qualified laboratory staff, not a result. "
+    "False-positive flags are leads: confirm with acid-treated beads or iBeads, a "
+    "second vendor, adsorption or a cell-based crossmatch, under the laboratory's "
+    "SOP. Eplet conclusions depend on the eplet table listed and assume negative "
+    "beads are true negatives (prozone can break that). Sample names from the file "
+    "are not included.")
+
+
+@dataclass
+class ScreeningSample:
+    number: int                                   # file order, 1-based
+    key: str = field(repr=False)                  # NEVER shown: see PRIVACY above
+    panel: AntibodyImport = field(default_factory=AntibodyImport)
+
+    @property
+    def name(self) -> str:
+        return f"Sample {self.number}"
+
+    def positives(self, cutoff: int) -> list[ImportedAntibody]:
+        return sorted((a for a in self.panel.antibodies if a.mfi >= cutoff),
+                      key=lambda a: -a.mfi)
+
+
+@dataclass
+class ScreeningImport:
+    samples: list[ScreeningSample] = field(default_factory=list)
+    by_sample_column: bool = False      # False: the whole file is one sample
+
+
+def _sample_column(rows: list[list[str]]) -> tuple[int, int] | None:
+    """(header row, sample column) when the antibody header row names a sample."""
+    for index, row in enumerate(rows[:200]):
+        cells = [_cell(c).lower() for c in row]
+        if not any(cells) or not _header_pairs(cells):
+            continue
+        for col, cell in enumerate(cells):
+            if cell in SAMPLE_HEADERS:
+                return index, col
+        return None
+    return None
+
+
+def split_samples(rows: list[list[str]]) -> ScreeningImport:
+    """A screening export -> one full bead panel per sample (negatives kept).
+
+    Rows are grouped by the sample column; a sample cell left blank under
+    the first one (a block layout) belongs to the sample above it. The
+    sample column is blanked before parsing (see PRIVACY above).
+    """
+    found = _sample_column(rows)
+    if found is None:
+        panel = parse_antibody_table(rows)
+        samples = [ScreeningSample(1, "", panel)] if panel.antibodies or panel.skipped else []
+        return ScreeningImport(samples, False)
+    head, col = found
+
+    def blank(row: list) -> list:
+        return [("" if i == col else c) for i, c in enumerate(row)]
+
+    groups: dict[str, list[tuple[int, list]]] = {}
+    current = ""
+    for line, row in enumerate(rows[head + 1:], start=head + 2):
+        cells = [_cell(c) for c in row]
+        if not any(cells):
+            continue
+        if col < len(cells) and cells[col]:
+            current = cells[col]
+        groups.setdefault(current, []).append((line, blank(row)))
+
+    result = ScreeningImport(by_sample_column=True)
+    for number, (key, items) in enumerate(groups.items(), start=1):
+        panel = parse_antibody_table([blank(rows[head])] + [r for _, r in items])
+        lines = [head + 1] + [line for line, _ in items]     # local -> file row
+        for item in panel.antibodies:
+            item.source_row = lines[item.source_row - 1]
+        for item in panel.skipped:
+            item.source_row = lines[item.source_row - 1]
+        result.samples.append(ScreeningSample(number, key, panel))
+    return result
+
+
+def find_sample(imported: ScreeningImport, typed: str) -> ScreeningSample | None:
+    """The sample whose ID equals what the user typed (case and spaces ignored)."""
+    want = re.sub(r"\s+", "", typed).casefold()
+    if not want:
+        return None
+    for sample in imported.samples:
+        if re.sub(r"\s+", "", sample.key).casefold() == want:
+            return sample
+    return None
+
+
+@dataclass
+class BeadReview:
+    label: str                    # "B44 (B*44:02)"
+    specificity: str              # vendor serology, "B44"
+    mfi: int
+    hla_class: str
+    verdict: str
+    reasons: list[str]
+    refs: list[str]
+    pattern: str = ""             # self-allele | self-serology | self-eplets |
+                                  # single-bead | unexplained | shared-eplet
+
+
+@dataclass
+class DsaReview:
+    donor_entry: str
+    antibody: str                 # the antibody specificity it meets
+    mfi: int
+    verdict: str
+    reasons: list[str]
+    refs: list[str]
+
+
+@dataclass
+class ScreeningReview:
+    sample: str                   # "Sample 3"
+    cutoff: int
+    beads: list[BeadReview]
+    dsa: list[DsaReview] = field(default_factory=list)
+    recipient_typed: bool = False
+    donor_typed: bool = False
+    eplet_source: str = ""
+    notes: list[str] = field(default_factory=list)
+    unmapped_donor: list[str] = field(default_factory=list)
+
+    def count(self, verdict: str) -> int:
+        return sum(b.verdict == verdict for b in self.beads)
+
+    @property
+    def cited(self) -> list[str]:
+        keys = [k for item in self.beads + self.dsa for k in item.refs]
+        return list(dict.fromkeys(list(CORE_REFERENCES) + keys))
+
+
+def _own_allele(bead_allele: str, recipient: list[str]) -> str | None:
+    """The patient's allele a bead chain equals, at 2 fields (1-field cannot tell)."""
+    for own in recipient:
+        if ":" in own and ":" in bead_allele and alleles_match(bead_allele, own):
+            return own
+    return None
+
+
+def _few(items, n: int = 6) -> str:
+    items = list(items)
+    return ", ".join(items[:n]) + (f" (+{len(items) - n} more)" if len(items) > n else "")
+
+
+def _bead_alleles(item: ImportedAntibody) -> tuple[str, ...]:
+    source = item.molecular or (item.specificity if "*" in item.specificity else "")
+    pair = heterodimer(source)
+    return pair or tuple(normalize_allele(a) for a in ALLELE_RE.findall(source))
+
+
+def review_screening(sample: ScreeningSample, mfi_cutoff: int = DEFAULT_MFI_CUTOFF, *,
+                     recipient_alleles: list[str] | None = None,
+                     donor_alleles: list[str] | None = None,
+                     eplet_table: dict[str, frozenset[str]] | None = None,
+                     eplet_source: str = "") -> ScreeningReview:
+    """False-positive review of one sample's positive beads, and its DSA."""
+    recipient = [normalize_allele(a) for a in recipient_alleles or [] if a.strip()]
+    molecular_self = [a for a in recipient if "*" in a]
+    self_antigens = {allele_to_serology(a).antigen for a in recipient} - {None}
+    donor = [a.strip() for a in donor_alleles or [] if a.strip()]
+
+    beads, _ = beads_from_import(sample.panel)
+    by_label = {b.label: b for b in beads}
+    analysis = (eplet_antibody_analysis(beads, eplet_table, molecular_self, mfi_cutoff,
+                                        [d for d in donor if "*" in d])
+                if eplet_table else None)
+    self_eplets: set[str] = set()
+    self_known = bool(molecular_self)
+    if eplet_table:
+        for allele in molecular_self:
+            eplets = eplets_of(allele, eplet_table)
+            if eplets is None:
+                self_known = False
+            else:
+                self_eplets |= eplets
+
+    review = ScreeningReview(sample.name, mfi_cutoff, [], recipient_typed=bool(recipient),
+                             donor_typed=bool(donor), eplet_source=eplet_source)
+    for item in sample.positives(mfi_cutoff):
+        bead = by_label.get(item.label)
+        alleles = _bead_alleles(item)
+        klass = _gene_class(alleles[0]) if alleles else antibody_class(item.specificity)
+        verdict, reasons, refs, pattern = FP_NOT_ASSESSED, [], [], ""
+
+        own = [(a, _own_allele(a, molecular_self)) for a in alleles]
+        if alleles and all(o for _, o in own):
+            verdict, pattern = FP_LIKELY, "self-allele"
+            reasons.append(
+                f"The bead is the patient's own {'/'.join(o for _, o in own)}. An "
+                "alloantibody does not react with self HLA: reactivity to a self allele "
+                "on a single antigen bead is typical of antibody to denatured (cryptic) "
+                "HLA on the bead.")
+            refs += ["grenzi2013", "devriese2023", "jucaud2017"]
+        elif any(o for _, o in own):
+            reasons.append(f"One chain ({_few(o for _, o in own if o)}) is the patient's "
+                           "own; an alloantibody would see the other chain.")
+        elif not alleles and item.specificity in self_antigens:
+            verdict, pattern = FP_POSSIBLE, "self-serology"
+            reasons.append(
+                f"Same serologic antigen as the patient's own {item.specificity}, and the "
+                "bead's allele is not given: self-reactivity cannot be told from an "
+                "allele-specific antibody.")
+            refs += ["grenzi2013", "du2026"]
+
+        if verdict != FP_LIKELY and analysis is not None and bead is not None:
+            if bead.eplets is None:
+                reasons.append("Bead allele not in the eplet table: eplets not assessed.")
+            elif self_known and not (bead.eplets - self_eplets):
+                verdict, pattern = FP_LIKELY, "self-eplets"
+                reasons.append(
+                    "Every eplet on this bead is also on the patient's own alleles: there "
+                    "is no foreign eplet for an alloantibody to recognise (HLAMatchmaker "
+                    "principle).")
+                refs += ["duq2002", "devriese2023", "kramer2019"]
+            else:
+                fits = [c for c in analysis.candidates
+                        if c.consistent and c.hla_class == bead.hla_class
+                        and bead.label in c.positive_beads]
+                shared = [c for c in fits if len(c.positive_beads) > 1]
+                if shared:
+                    verdict, pattern = FP_SUPPORTED, "shared-eplet"
+                    best = max(shared, key=lambda c: len(c.positive_beads))
+                    others = len(best.positive_beads) - 1
+                    reasons.append(
+                        f"Eplet {best.eplet} is shared with {others} other positive "
+                        f"bead{'s' if others > 1 else ''} and is on no negative bead"
+                        + (f" (also fitting: {_few(c.eplet for c in shared if c is not best)})"
+                           if len(shared) > 1 else "") + ".")
+                    refs += ["duq2014", "elawar2007"]
+                elif fits:
+                    verdict, pattern = FP_POSSIBLE, "single-bead"
+                    reasons.append(
+                        f"Only eplet(s) {_few(c.eplet for c in fits)} fit, and no other "
+                        "positive bead carries them: a single-bead pattern, either an "
+                        "allele-specific antibody or antibody to denatured antigen.")
+                    refs += ["mccaughan2019", "oaks2014", "du2026"]
+                else:
+                    verdict, pattern = FP_POSSIBLE, "unexplained"
+                    foreign = sorted(bead.eplets - self_eplets)
+                    reasons.append(
+                        "No eplet explains it: each of its foreign eplets ("
+                        f"{_few(foreign) or 'none listed'}) is also on a negative bead. "
+                        "Isolated reactivity like this is typical of denatured or cryptic "
+                        "HLA, of 'natural' cross-reactive antibody, or of an epitope not in "
+                        "the eplet table.")
+                    refs += ["mccaughan2019", "oaks2014", "jacob2011", "morales2008",
+                             "kramer2019"]
+        elif bead is None and verdict == FP_NOT_ASSESSED:
+            reasons.append("Vendor serology only (no allele name): eplets cannot be "
+                           "assigned.")
+        elif analysis is None and verdict == FP_NOT_ASSESSED:
+            reasons.append("No eplet table loaded: only the self-allele check was made.")
+        review.beads.append(BeadReview(item.label, item.specificity, item.mfi, klass,
+                                       verdict, reasons, list(dict.fromkeys(refs)), pattern))
+
+    review.beads.sort(key=lambda b: (_VERDICT_ORDER.index(b.verdict), -b.mfi))
+    if not recipient:
+        review.notes.append("No recipient typing: the self-allele and self-eplet checks "
+                            "were not possible.")
+    elif analysis is not None and analysis.self_missing:
+        review.notes.append("Patient alleles missing from the eplet table: "
+                            + _few(analysis.self_missing))
+    if analysis is not None:
+        review.notes.append("Eplet consistency assumes negative beads are true negatives; "
+                            "a prozone effect can make a true eplet look inconsistent.")
+    if donor:
+        _review_dsa(review, sample, donor, analysis, eplet_table)
+    return review
+
+
+def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[str],
+                analysis: EpletAnalysis | None,
+                eplet_table: dict[str, frozenset[str]] | None) -> None:
+    cutoff = review.cutoff
+    flagged = {b.label: b for b in review.beads if b.verdict in (FP_LIKELY, FP_POSSIBLE)}
+    xm = virtual_crossmatch(Donor("donor", donor), Recipient("sample", sample.panel.to_results()),
+                            cutoff)
+    review.unmapped_donor = list(xm.unmapped_alleles)
+
+    def meets(item: ImportedAntibody, target: str) -> bool:
+        if normalize_specificity(item.specificity) == target:
+            return True
+        targets, _ = antibody_targets(item.specificity)
+        return target in targets or ("*" in target and any(
+            alleles_match(a, target) for a in _bead_alleles(item)))
+
+    def behind(entry: str, antigen: str) -> bool:
+        if "*" in antigen:
+            return "*" in entry and alleles_match(entry, antigen)
+        return allele_to_serology(entry).antigen == antigen
+
+    covered: set[str] = set()
+    for hit in xm.hits:
+        same = [it for it in sample.panel.antibodies if meets(it, hit.matched_specificity)]
+        positive = [it for it in same if it.mfi >= cutoff]
+        bad = [it for it in positive if it.label in flagged]
+        for entry in [d for d in donor if behind(d, hit.donor_antigen)] or [hit.donor_antigen]:
+            covered.add(normalize_allele(entry))
+            verdict, reasons, refs = DSA_UNRESOLVED, [], []
+            two_fields = "*" in entry and ":" in entry
+            own = [it for it in same if two_fields and any(
+                ":" in a and alleles_match(a, entry) for a in _bead_alleles(it))]
+            own_pos = [it for it in own if it.mfi >= cutoff]
+            if own_pos:
+                # A single-bead pattern on the donor's OWN allele is what an
+                # allele-specific antibody looks like: a caution, not a doubt.
+                worst = [flagged[it.label] for it in own_pos if it.label in flagged
+                         and flagged[it.label].pattern != "single-bead"]
+                caution = [flagged[it.label] for it in own_pos if it.label in flagged
+                           and flagged[it.label].pattern == "single-bead"]
+                if worst and len(worst) == len(own_pos):
+                    verdict = DSA_QUESTIONABLE
+                    reasons.append(f"The bead of the donor's allele ({_few(b.label for b in worst)}) "
+                                   f"is positive but flagged: {worst[0].reasons[0]}")
+                    refs += worst[0].refs
+                else:
+                    verdict = DSA_ALLELE
+                    reasons.append(f"The bead of the donor's own allele is positive: "
+                                   f"{_few(f'{it.label} {it.mfi}' for it in own_pos)}.")
+                    refs += ["tait2013"]
+                    if caution:
+                        reasons.append("Its reactivity is confined to this bead: an "
+                                       "allele-specific antibody to the donor's allele, or "
+                                       "denatured antigen; confirm with a cell-based "
+                                       "crossmatch.")
+                        refs += ["du2026", "mccaughan2019"]
+            elif own:
+                verdict = DSA_NOT_ALLELE
+                reasons.append(
+                    f"The bead of the donor's allele {entry} is negative "
+                    f"({_few(f'{it.label} {it.mfi}' for it in own)}); the anti-"
+                    f"{hit.matched_specificity} reactivity is on other allele(s): "
+                    f"{_few(it.label for it in positive) or '-'}. An allele-specific "
+                    "antibody does not react with this donor; confirm with a cell-based "
+                    "crossmatch.")
+                if "DQ" in entry or "DP" in entry:
+                    reasons.append("For DQ/DP the bead's alpha/beta pairing may differ "
+                                   "from the donor's.")
+                refs += ["du2026", "lim2024"]
+            elif two_fields and analysis is not None and eplet_table is not None \
+                    and eplets_of(entry, eplet_table) is not None:
+                labels = {it.label for it in positive}
+                explaining = [c for c in analysis.candidates if c.consistent
+                              and labels & set(c.positive_beads)]
+                carried = [c.eplet for c in explaining
+                           if c.eplet in eplets_of(entry, eplet_table)]
+                if carried:
+                    verdict = DSA_EPLET
+                    reasons.append(f"No bead for the donor's allele {entry}, but it carries "
+                                   f"eplet(s) {_few(carried)} that explain the positive "
+                                   f"anti-{hit.matched_specificity} bead(s).")
+                    refs += ["duq2014", "star2019"]
+                elif explaining:
+                    verdict = DSA_NOT_EPLET
+                    reasons.append(f"The positive anti-{hit.matched_specificity} beads are "
+                                   f"explained by eplet(s) {_few(c.eplet for c in explaining)}, "
+                                   f"none of which is on the donor's {entry}: possibly an "
+                                   "allele-specific antibody the donor lacks. Confirm with a "
+                                   "cell-based crossmatch.")
+                    refs += ["du2026", "lim2024", "kramer2019"]
+                elif positive and len(bad) == len(positive):
+                    verdict, refs = DSA_QUESTIONABLE, refs + [
+                        k for it in bad for k in flagged[it.label].refs]
+                    reasons.append(f"No eplet explains the positive anti-"
+                                   f"{hit.matched_specificity} beads, and every one is "
+                                   f"flagged ({_few(it.label for it in bad)}).")
+                else:
+                    reasons.append("No eplet explains the positive beads; see the "
+                                   "false-positive review.")
+            elif positive and len(bad) == len(positive):
+                verdict = DSA_QUESTIONABLE
+                reasons.append(f"Every positive anti-{hit.matched_specificity} bead is "
+                               f"flagged as a possible false positive "
+                               f"({_few(it.label for it in bad)}).")
+                refs += [k for it in bad for k in flagged[it.label].refs]
+            elif not two_fields:
+                reasons.append(f"Donor typed at antigen or 1-field level ({entry}): an "
+                               "allele-level assignment needs 2-field donor typing.")
+                refs += ["lim2024", "star2017"]
+            else:
+                reasons.append(f"No bead for the donor's allele {entry} and no eplet data "
+                               "for it.")
+            review.dsa.append(DsaReview(entry, hit.matched_specificity, hit.mfi, verdict,
+                                        reasons, list(dict.fromkeys(refs))))
+
+    # A donor allele the serology source cannot read still meets its own bead.
+    for entry in review.unmapped_donor:
+        own_pos = [it for it in sample.positives(cutoff) if ":" in entry and any(
+            ":" in a and alleles_match(a, entry) for a in _bead_alleles(it))]
+        if own_pos:
+            covered.add(normalize_allele(entry))
+            review.dsa.append(DsaReview(
+                entry, own_pos[0].specificity, own_pos[0].mfi, DSA_ALLELE,
+                [f"No serology for the donor's {entry}, but its own bead is positive: "
+                 f"{_few(f'{it.label} {it.mfi}' for it in own_pos)}."], ["tait2013"]))
+
+    if analysis is not None:
+        extra: dict[str, list[tuple[str, list[str]]]] = {}
+        for allele, eplet, beads in analysis.donor_hits:
+            if allele not in covered and not any(alleles_match(allele, c) for c in covered
+                                                 if "*" in c):
+                extra.setdefault(allele, []).append((eplet, beads))
+        for allele, found in extra.items():
+            beads = sorted({b for _, b_list in found for b in b_list})
+            review.dsa.append(DsaReview(
+                allele, "eplet " + _few(e for e, _ in found), 0, DSA_POSSIBLE,
+                [f"Donor allele {allele} carries eplet(s) {_few(e for e, _ in found)}, which "
+                 f"explain positive bead(s) {_few(beads)} though no bead of the donor's "
+                 "antigen is positive. Not in the serologic crossmatch: review."],
+                ["duq2014", "kramer2019"]))
+    review.dsa.sort(key=lambda d: (_DSA_ORDER.index(d.verdict), -d.mfi))
+
+
+@dataclass
+class ScreeningReport:
+    generated: str
+    settings: list[tuple[str, str]]
+    reviews: list[ScreeningReview]
+    comments: str = ""
+    disclaimer: str = SCREENING_DISCLAIMER
+
+    @property
+    def references(self) -> list[Reference]:
+        keys = dict.fromkeys(k for r in self.reviews for k in r.cited)
+        return [REFERENCES[k] for k in keys]
+
+
+def build_screening_report(reviews: list[ScreeningReview], *,
+                           settings: list[tuple[str, str]], comments: str = "",
+                           generated: str | None = None) -> ScreeningReport:
+    from datetime import datetime
+    return ScreeningReport(generated or datetime.now().astimezone().isoformat(
+        timespec="seconds"), settings, reviews, comments)
+
+
+def screening_report_to_pdf(report: ScreeningReport) -> bytes:
+    """The screening review (one or many samples) as an A4 PDF, in memory."""
+    kit = _PdfKit()
+    pl = kit.pl
+    title = "HLA Antibody Screening Review"
+    story = [pl.Paragraph(title, kit.title), kit.p(f"Generated {report.generated}"),
+             pl.Spacer(1, 6)]
+    big = type(kit.body)("big", parent=kit.body, fontSize=13, leading=16,
+                         fontName="Helvetica-Bold")
+    number = {r.key: i for i, r in enumerate(report.references, start=1)}
+
+    def cite(text: str, refs: list[str]) -> str:
+        marks = sorted({number[k] for k in refs if k in number})
+        return text + (f" [{', '.join(map(str, marks))}]" if marks else "")
+
+    for review in report.reviews:
+        story += [kit.heading(review.sample)]
+        summary = [("Positive beads", str(len(review.beads))),
+                   ("Likely false positive", str(review.count(FP_LIKELY))),
+                   ("Possible false positive", str(review.count(FP_POSSIBLE))),
+                   ("Supported by eplets", str(review.count(FP_SUPPORTED)))]
+        if review.donor_typed:
+            summary.append(("DSA to review", str(len(review.dsa))))
+        story.append(kit.boxed([[kit.p(k, kit.cell) for k, _ in summary],
+                                [kit.p(v, big) for _, v in summary]], "#555555",
+                               [kit.width / len(summary)] * len(summary)))
+        story.append(pl.Spacer(1, 6))
+        if review.beads:
+            story.append(kit.grid(
+                ["Bead", "MFI", "Class", "Review", "Reason"],
+                [[b.label, str(b.mfi), b.hla_class, b.verdict,
+                  cite(" ".join(b.reasons) or "-", b.refs)] for b in review.beads],
+                [kit.width * f for f in (.17, .08, .08, .15, .52)]))
+        else:
+            story.append(kit.p(f"No bead at or above MFI {review.cutoff}."))
+        if review.donor_typed:
+            story.append(pl.Spacer(1, 6))
+            story.append(kit.p("Donor-specific antibodies, reviewed at allele level", kit.head))
+            if review.dsa:
+                story.append(kit.grid(
+                    ["Donor", "Antibody", "MFI", "Review", "Reason"],
+                    [[d.donor_entry, d.antibody, str(d.mfi or "-"), d.verdict,
+                      cite(" ".join(d.reasons), d.refs)] for d in review.dsa],
+                    [kit.width * f for f in (.13, .13, .07, .16, .51)]))
+            else:
+                story.append(kit.p("No antibody at or above the cutoff meets the donor."))
+            if review.unmapped_donor:
+                story.append(kit.p("Donor entries without serology (not compared): "
+                                   + ", ".join(review.unmapped_donor), kit.cell))
+        for note in review.notes:
+            story.append(kit.p("• " + note, kit.cell))
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
+    story += kit.section("Comments", [kit.p(report.comments or "None.")])
+    story += kit.section("References", [kit.p(
+        f"{i}. {r.citation} doi:{r.doi} (PMID {r.pmid})", kit.cell)
+        for i, r in enumerate(report.references, start=1)])
+    story += [pl.Spacer(1, 18), kit.p("Reviewed by: ______________________    "
+                                      "Date: ______________", kit.body),
+              pl.Spacer(1, 8), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, title, f"{title} - generated {report.generated}")
+
+
+# ---------------------------------------------------------------------------
 # 5. Synthetic demonstration
 # ---------------------------------------------------------------------------
 

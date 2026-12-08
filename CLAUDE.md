@@ -39,14 +39,16 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 ## App layout (`app.py`)
 - Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
   cutoff, DQ/DP mode, positives only), and the active reference data.
-- A status strip (Data -> Review -> Result -> Report) above five tabs:
+- A status strip (Data -> Review -> Result -> Report) above six tabs:
   ① Data (identifiers, typing files, antibody report, Luminex raw),
   ② Review (the three input boxes, typing comparison),
   ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
-  Match grade / Eplets), ④ Reports & export (Crossmatch report: PDF + XML;
-  Match report; Typing report), ⚙ Reference data (IMGT WMDA, eplet table,
-  lot file).
-- The five stage tabs sit in `st.container(key="stage_tabs")` and the CSS
+  Match grade / Eplets), ④ Reports (Crossmatch report: PDF + XML;
+  Match report; Typing report), ⑤ Antibody screening (a menu of its own,
+  see below), ⚙ Reference (IMGT WMDA, eplet table, lot file).
+- Tab labels are short ("④ Reports", "⚙ Reference") so six fit one row at
+  1280 px; in-app pointers use the same short names.
+- The stage tabs sit in `st.container(key="stage_tabs")` and the CSS
   pins THAT tab bar under the header (`position: sticky`); nested tabs
   scroll normally. The transparent elements above it inherit the theme
   background so the bar is opaque in light and dark themes.
@@ -187,7 +189,7 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 
 ## Match report (`build_match_report`, `match_report_to_pdf`)
 - Donor vs recipient TYPING only: no antibodies, no patient identifiers.
-  Offered in ③ Results → Match grade and ④ → Match report (comments there).
+  Offered in ③ Results → Match grade and ④ Reports → Match report (comments there).
 - Follows the sidebar transplant type, one convention per report: HSCT =
   allele match grade + GvH/HvG per locus; solid organ = antigen mismatches
   (HvG) only. Haplotype sharing for a related donor (inferred, not phased).
@@ -196,6 +198,37 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   HvG. The report names the eplet table; a locus with an allele missing
   from it is "indeterminate", and a total over such a locus says
   "(incomplete)" so its count is never read as complete.
+
+## Antibody screening (`split_samples`, `review_screening`, ⑤ in the app)
+- A screening export of one or many sera: rows are grouped by a sample
+  column (`SAMPLE_HEADERS`; a blank cell belongs to the sample above). Each
+  sample keeps its FULL panel, negatives included.
+- PRIVACY: the sample cell (often an MRN/accession) is kept in memory only to
+  match an ID the user TYPES (`find_sample`). Samples are shown, reported and
+  exported as "Sample 1..n" in file order; the column is blanked before
+  parsing so no skipped-row text carries it; skipped rows are shown as row +
+  reason only. Loading another file clears the per-sample typings.
+- Per positive bead (`BeadReview`, verdict + pattern + reasons + refs):
+  LIKELY false positive = the patient's own allele (2-field match; a
+  1-field typing cannot tell) or every bead eplet is a self eplet; POSSIBLE =
+  no consistent eplet explains it ("unexplained"), or only an eplet on that
+  bead alone ("single-bead"), or same serology as self with no bead allele;
+  SUPPORTED = an eplet shared with other positive beads and on no negative
+  bead. Without typing or eplet table nothing is called false.
+- DSA review (donor typing): serologic DSA from `virtual_crossmatch`, then
+  per donor allele: own-allele bead positive -> DSA (allele level; a
+  single-bead flag there is a caution, other flags -> questionable); own
+  bead negative -> not DSA at allele level; no bead -> the eplets explaining
+  the positive beads, carried or not by the donor allele; antigen-level
+  donor typing -> unresolved. Donor alleles carrying a consistent eplet with
+  no serologic hit -> "possible DSA (shared eplet)".
+- `REFERENCES`: every entry was checked against PubMed (PMID + DOI). Add a
+  reference only after checking it the same way; never cite from memory.
+  Reasons carry reference keys; the PDF numbers them, the app links DOIs.
+- It is an interpretation aid; confirmation (acid-treated beads / iBeads,
+  second vendor, adsorption, cell-based crossmatch) is the lab's.
+- "Use this sample for the crossmatch" hands the panel and typings to ②;
+  values from the synthetic example stay marked as example data.
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient
