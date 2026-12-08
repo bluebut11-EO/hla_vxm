@@ -35,6 +35,9 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     Recipient,
     virtual_crossmatch,
     eplet_mismatch,
+    eplet_mismatch_both,
+    build_match_report,
+    match_report_to_pdf,
     unacceptable_antigens,
     load_antibodies_from_csv,
     parse_antibody_table,
@@ -186,6 +189,18 @@ st.markdown("""
   .stage.ind { border-color:#9a6700; background:#9a670014; color:#9a6700; }
   .st-key-lab_comments textarea { font-family: inherit; font-size: 1rem !important; }
   p.ref { font-size:.88rem; margin:.1rem 0 .5rem; line-height:1.3; }
+  /* Stage tabs (Data · Review · Results · Reports · Reference) stay pinned
+     under the header while the page scrolls. Only the bar in the keyed
+     container: the nested tabs inside a stage scroll as usual. The elements
+     between the app and the bar are transparent, so they inherit the theme's
+     background (light or dark) and the pinned bar is opaque in both. */
+  .stApp *:has(.st-key-stage_tabs),
+  .st-key-stage_tabs, .st-key-stage_tabs > [data-testid="stTabs"],
+  .st-key-stage_tabs > [data-testid="stTabs"] > div { background-color: inherit; }
+  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] {
+    position: sticky; top: 3.75rem; z-index: 99; background-color: inherit;
+    border-bottom: 1px solid rgba(128,128,128,.3);
+  }
 </style>
 """, unsafe_allow_html=True)
 
@@ -726,9 +741,12 @@ def kept_reference(kind: str, uploaded) -> list[StoredFile]:
 #   code, although it is shown last, because every other stage reads it.
 # ===========================================================================
 status_strip = st.container()
-tab_data, tab_review, tab_results, tab_report, tab_ref = st.tabs(
-    ["①  Data", "②  Review", "③  Results", "④  Reports & export",
-     "⚙  Reference data"])
+# The keyed container lets the CSS above pin THIS tab bar (not the nested
+# ones) to the top of the window while the page scrolls.
+with st.container(key="stage_tabs"):
+    tab_data, tab_review, tab_results, tab_report, tab_ref = st.tabs(
+        ["①  Data", "②  Review", "③  Results", "④  Reports & export",
+         "⚙  Reference data"])
 
 
 # --- ⚙ reference data ---------------------------------------------------------
@@ -1333,6 +1351,7 @@ class Analysis:
     haplotypes: object
     trace: list
     eplets: object
+    eplets_gvh: object          # HSCT only: recipient eplets foreign to the donor
     antibody_eplets: object
     no_allele_beads: list
     interpretation: list
@@ -1354,8 +1373,11 @@ def run_analysis() -> tuple[Analysis | None, str]:
     result = virtual_crossmatch(donor, recipient, mfi_cutoff, chain_mode)
     score = compare_typing(donor, recipient, match_loci, match_level)
     haplotypes = assess_haplotypes(score, relationship) if recipient_alleles else None
-    eplets = (eplet_mismatch(donor, recipient, eplet_table or None)
-              if recipient_alleles else None)
+    eplets = eplets_gvh = None
+    if recipient_alleles and transplant == "hsct":
+        eplets, eplets_gvh = eplet_mismatch_both(donor, recipient, eplet_table or None)
+    elif recipient_alleles:
+        eplets = eplet_mismatch(donor, recipient, eplet_table or None)
 
     antibody_eplets, no_allele = None, []
     panel = st.session_state.get("panel")
@@ -1368,7 +1390,7 @@ def run_analysis() -> tuple[Analysis | None, str]:
         donor, recipient, result, crossmatch_verdict(result),
         unacceptable_antigens(recipient, mfi_cutoff, chain_mode),
         score, haplotypes, trace_typing(donor, recipient, mfi_cutoff, chain_mode),
-        eplets, antibody_eplets, no_allele,
+        eplets, eplets_gvh, antibody_eplets, no_allele,
         interpret(result, score, transplant, relationship, haplotypes, eplets)), ""
 
 
@@ -1485,7 +1507,7 @@ def trace_section(a: Analysis) -> None:
                "serology. Molecular names are shown, not compared.")
 
 
-def match_section(a: Analysis) -> None:
+def match_section(a: Analysis, panel_where: str = "results") -> None:
     score, haplotypes = a.score, a.haplotypes
     if not a.recipient.alleles:
         st.info("Enter the recipient's HLA typing to compare typings.")
@@ -1536,12 +1558,95 @@ def match_section(a: Analysis) -> None:
             st.error(haplotypes.notes[0])
         for note in haplotypes.notes[1 if haplotypes.consistent is False else 0:]:
             st.caption(note)
+    match_report_panel(a, panel_where)
+
+
+def match_report_settings() -> list[tuple[str, str]]:
+    rows = [
+        ("Software", _engine.SOFTWARE),
+        ("Transplant type", "HSCT (allele level, both directions)" if transplant == "hsct"
+         else "Solid organ (antigen level, host-versus-graft)"),
+        ("Donor relationship", relationship.capitalize()),
+        ("Match grade" if transplant == "hsct" else "Loci compared", grade),
+        ("Serology source", serology_source()),
+        ("Eplet table", eplet_label if eplet_table else "illustrative demo table"),
+        ("NMDP code table", mac_table().label if mac_table() else "none loaded"),
+    ]
+    typing_demo = [label for key, (label, default) in DEMO_INPUTS.items()
+                   if key in ("donor_text", "recipient_text")
+                   and st.session_state.get(key) == default]
+    if typing_demo:
+        rows.append(("Input data", "INCLUDES BUILT-IN EXAMPLE DATA: "
+                     + ", ".join(typing_demo)))
+    return rows
+
+
+def match_report_panel(a: Analysis, where: str) -> None:
+    """Download a donor-vs-recipient TYPING report: no antibodies, no identifiers.
+
+    Shown in ③ Results → Match grade and ④ → Match report (`where` keeps the
+    two sets of widgets apart). The report type follows 1 · Case → Transplant.
+    """
+    st.markdown("#### Match report (typing only)")
+    if not a.recipient.alleles:
+        st.info("Enter the recipient's HLA typing to build a match report.")
+        return
+    kind = ("HSCT — allele match grade, GvH and HvG" if transplant == "hsct"
+            else "Solid organ — antigen mismatches, host-versus-graft")
+    hint(f"Donor vs recipient typing as a report of its own: <b>{kind}</b> "
+         "(follows <b>1 · Case → Transplant</b> in the sidebar), haplotype sharing "
+         "for a related donor, and optionally the eplet comparison. Antibodies and "
+         "patient identifiers are not included.")
+    include = st.checkbox("Include the eplet (epitope) comparison", value=True,
+                          key=f"match_eplets_{where}")
+    if where == "report":
+        st.text_area("Comments for the match report", key="match_comments", height=80,
+                     placeholder="Reviewer's comments — no patient identifiers")
+    report = build_match_report(
+        a.donor, a.recipient, transplant=transplant, genes=match_loci,
+        relationship=relationship, settings=match_report_settings(),
+        eplet_table=eplet_table or None,
+        eplet_source=(eplet_label if eplet_table else "illustrative demo table"),
+        include_eplets=include, comments=st.session_state.get("match_comments", ""))
+    stamp = report.generated[:16].replace("-", "").replace(":", "").replace("T", "_")
+    kind_slug = "hsct" if transplant == "hsct" else "sot"
+    try:
+        st.download_button("⬇  Download match report (PDF)", match_report_to_pdf(report),
+                           file_name=f"hla_match_{kind_slug}_{stamp}.pdf",
+                           mime="application/pdf", type="primary",
+                           key=f"match_pdf_{where}")
+    except RuntimeError as exc:
+        st.error(str(exc))
+    if where == "results":
+        st.caption("Comments for this report: ④ Reports & export → Match report.")
 
 
 def eplet_section(a: Analysis) -> None:
-    st.markdown("#### Antigen vs eplet mismatch (HLAMatchmaker principle)")
+    st.markdown("#### Typing epitope (eplet) comparison — HLAMatchmaker principle")
     if a.eplets is None:
         st.info("Enter the recipient's HLA typing to compare eplets.")
+    elif a.eplets_gvh is not None:
+        # HSCT is bidirectional: show the GvH direction beside the HvG one.
+        gvh = {r.locus: r for r in a.eplets_gvh.loci}
+        rows = []
+        for h in a.eplets.loci:
+            g = gvh.get(h.locus)
+            rows.append({
+                "Locus": h.locus,
+                "Eplet MM GvH": g.eplet_mismatches if g else "—",
+                "GvH risk": g.risk if g else "—",
+                "Recipient-only eplets (GvH)":
+                    (", ".join(g.mismatched_eplets) or "—") if g else "—",
+                "Eplet MM HvG": h.eplet_mismatches, "HvG risk": h.risk,
+                "Donor-only eplets (HvG)": ", ".join(h.mismatched_eplets) or "—",
+            })
+        st.dataframe(rows, width="stretch", hide_index=True)
+        missing = sorted(set(a.eplets.unmapped_alleles) | set(a.eplets_gvh.unmapped_alleles))
+        if missing:
+            st.warning("No eplet data — affected loci are indeterminate: "
+                       + md_safe(", ".join(missing)))
+        hint("GvH = the recipient's eplets absent from all of the donor's alleles "
+             "of the same class (the donor's T cells meet them); HvG = the reverse.")
     else:
         st.dataframe([{
             "Locus": r.locus, "Antigen MM": r.antigen_mismatches,
@@ -1551,6 +1656,7 @@ def eplet_section(a: Analysis) -> None:
         if a.eplets.unmapped_alleles:
             st.warning("No eplet data — affected loci are indeterminate: "
                        + md_safe(", ".join(a.eplets.unmapped_alleles)))
+    if a.eplets is not None:
         table_note = ("the laboratory's eplet table (⚙ Reference data)" if eplet_table
                       and not eplet_label.startswith("illustrative")
                       else "the built-in ILLUSTRATIVE demo table — load the lab's "
@@ -1641,7 +1747,7 @@ with tab_results:
             match_section(analysis)
         with r4:
             eplet_section(analysis)
-        hint("Next: <b>④ Interpretation & export</b> — review the interpretation, "
+        hint("Next: <b>④ Reports & export</b> — review the interpretation, "
              "add comments, download PDF / XML.")
 
 
@@ -1829,8 +1935,14 @@ def typing_report_tab() -> None:
 
 
 with tab_report:
-    sub_xm, sub_typing = st.tabs(["Crossmatch report", "Typing report"])
+    sub_xm, sub_match, sub_typing = st.tabs(
+        ["Crossmatch report", "Match report", "Typing report"])
     with sub_xm:
         crossmatch_report()
+    with sub_match:
+        if analysis is None:
+            st.info(waiting_for)
+        else:
+            match_section(analysis, panel_where="report")
     with sub_typing:
         typing_report_tab()

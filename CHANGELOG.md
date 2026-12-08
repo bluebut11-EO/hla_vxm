@@ -32,6 +32,12 @@ version that produced it.
 **Reports and apps**
 - Crossmatch report (PDF, XML) and HLA typing report (PDF with user-entered
   cPRA); software version and reference data printed on each.
+- HLA match report (PDF): donor vs recipient typing only, for HSCT (allele
+  match grade, GvH / HvG) or solid organ (antigen mismatches), with
+  haplotype sharing and an optional eplet comparison — both directions for
+  HSCT, also shown in ③ Results → Eplets.
+- The stage tabs (Data, Review, Results, Reports, Reference) stay pinned at
+  the top while the page scrolls.
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
 

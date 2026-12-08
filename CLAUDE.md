@@ -43,8 +43,13 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   ① Data (identifiers, typing files, antibody report, Luminex raw),
   ② Review (the three input boxes, typing comparison),
   ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
-  Match grade / Eplets), ④ Interpretation & export (interpretation, lab
-  comments, PDF + XML), ⚙ Reference data (IMGT WMDA, eplet table, lot file).
+  Match grade / Eplets), ④ Reports & export (Crossmatch report: PDF + XML;
+  Match report; Typing report), ⚙ Reference data (IMGT WMDA, eplet table,
+  lot file).
+- The five stage tabs sit in `st.container(key="stage_tabs")` and the CSS
+  pins THAT tab bar under the header (`position: sticky`); nested tabs
+  scroll normally. The transparent elements above it inherit the theme
+  background so the bar is opaque in light and dark themes.
 - ⚙ Reference data is FILLED FIRST in code though shown last: every other
   stage reads the serology source and tables it sets.
 - Results are recomputed on every change (`run_analysis`); there is no run
@@ -175,6 +180,18 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - Recipient: positive specificities (>= cutoff) by class I / II side by
   side, unacceptable antigens, and a cPRA the USER enters with its basis
   (it is calculated elsewhere, e.g. the OPTN calculator; we do not compute it).
+
+## Match report (`build_match_report`, `match_report_to_pdf`)
+- Donor vs recipient TYPING only: no antibodies, no patient identifiers.
+  Offered in ③ Results → Match grade and ④ → Match report (comments there).
+- Follows the sidebar transplant type, one convention per report: HSCT =
+  allele match grade + GvH/HvG per locus; solid organ = antigen mismatches
+  (HvG) only. Haplotype sharing for a related donor (inferred, not phased).
+- Optional eplet comparison (`eplet_mismatch_both`): HSCT both directions
+  (GvH = the same HLAMatchmaker rule with the parties swapped), solid organ
+  HvG. The report names the eplet table; a locus with an allele missing
+  from it is "indeterminate", and a total over such a locus says
+  "(incomplete)" so its count is never read as complete.
 
 ## Transplant setting (`compare_typing`, `assess_haplotypes`, `interpret`)
 - SOLID ORGAN is one-directional: only HvG (donor antigens the recipient

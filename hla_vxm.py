@@ -3666,6 +3666,222 @@ def typing_report_to_pdf(report: HlaTypingReport) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# 4c. HLA match report: donor vs recipient typing only (no antibodies)
+# ---------------------------------------------------------------------------
+#
+# For a donor search or work-up, the typing comparison is often wanted on its
+# own: an HSCT allele match grade (both directions), or a solid-organ antigen
+# mismatch count (host-versus-graft only), with the eplet comparison beside
+# it. One setting, one convention: never a match grade beside a mismatch count.
+
+MATCH_REPORT_DISCLAIMER = (
+    "Typing comparison for review by qualified laboratory staff; it does not "
+    "consider antibodies. Haplotype sharing is inferred from two genotypes, "
+    "not phased. Eplet counts depend on the eplet table listed above. "
+    "Patient identifiers are not included.")
+
+
+def eplet_mismatch_both(donor: Donor, recipient: Recipient,
+                        table: dict[str, frozenset[str]] | None = None,
+                        ) -> tuple[EpletMismatchResult, EpletMismatchResult]:
+    """Eplet mismatch in both directions.
+
+    HvG: donor eplets the recipient lacks (what the recipient can respond to).
+    GvH: recipient eplets the donor lacks (what a donor graft can respond to,
+    HSCT). The same HLAMatchmaker rule, with the parties swapped.
+    """
+    hvg = eplet_mismatch(donor, recipient, table)
+    gvh = eplet_mismatch(Donor(recipient.record_id, list(recipient.alleles)),
+                         Recipient(donor.record_id, [], list(donor.alleles)), table)
+    return hvg, gvh
+
+
+@dataclass
+class HlaMatchReport:
+    transplant: str                       # "hsct" | "solid_organ"
+    generated: str
+    settings: list[tuple[str, str]]
+    summary: list[tuple[str, str]]        # headline figures, label -> value
+    score: MatchScore
+    findings: list[str]                   # short notes for the reader
+    relationship: str = "unrelated"
+    haplotypes: HaplotypeAssessment | None = None
+    eplets_hvg: EpletMismatchResult | None = None
+    eplets_gvh: EpletMismatchResult | None = None   # HSCT only
+    eplet_source: str = ""
+    comments: str = ""
+    disclaimer: str = MATCH_REPORT_DISCLAIMER
+
+    @property
+    def title(self) -> str:
+        return ("HLA Match Report - HSCT (allele level)" if self.transplant == "hsct"
+                else "HLA Match Report - Solid organ (antigen level)")
+
+
+def _eplet_total(result: EpletMismatchResult | None) -> str:
+    if result is None or not result.loci:
+        return "-"
+    total = sum(r.eplet_mismatches for r in result.loci)
+    if any(r.risk == "indeterminate" for r in result.loci):
+        return f"{total} (incomplete)"
+    return str(total)
+
+
+def build_match_report(donor: Donor, recipient: Recipient, *,
+                       transplant: str = "hsct",
+                       genes: tuple[str, ...] = HSCT_LOCI_10,
+                       relationship: str = "unrelated",
+                       settings: list[tuple[str, str]] | None = None,
+                       eplet_table: dict[str, frozenset[str]] | None = None,
+                       eplet_source: str = "",
+                       include_eplets: bool = True,
+                       comments: str = "",
+                       generated: str | None = None) -> HlaMatchReport:
+    """Donor vs recipient typing, as a report of its own.
+
+    HSCT compares alleles in both directions (match grade, GvH, HvG). Solid
+    organ compares antigens in the host-versus-graft direction only. With
+    include_eplets the eplet mismatch is added: both directions for HSCT,
+    host-versus-graft for solid organ. eplet_table None = the illustrative
+    demo table, and eplet_source should say so.
+    """
+    from datetime import datetime
+    hsct = transplant == "hsct"
+    score = compare_typing(donor, recipient, genes, "allele" if hsct else "antigen")
+    haplotypes = assess_haplotypes(score, relationship) if score.scored else None
+    hvg = gvh = None
+    if include_eplets:
+        if hsct:
+            hvg, gvh = eplet_mismatch_both(donor, recipient, eplet_table)
+        else:
+            hvg = eplet_mismatch(donor, recipient, eplet_table)
+
+    if hsct:
+        summary = [("Allele match grade", score.label),
+                   ("Graft-versus-host mismatches", str(score.gvh_mismatches)),
+                   ("Host-versus-graft mismatches", str(score.hvg_mismatches))]
+        if include_eplets:
+            summary += [("Eplet mismatches, GvH", _eplet_total(gvh)),
+                        ("Eplet mismatches, HvG", _eplet_total(hvg))]
+    else:
+        summary = [("Antigen mismatches (HvG)",
+                    f"{score.hvg_mismatches}/{2 * len(score.scored)}"),
+                   ("Shared antigens", f"{score.matched}/{score.total}")]
+        if include_eplets:
+            summary.append(("Eplet mismatches (HvG)", _eplet_total(hvg)))
+
+    findings: list[str] = []
+    if score.untyped:
+        findings.append("Not typed in both parties, not scored: "
+                        + ", ".join(score.untyped) + ".")
+    if hsct and score.unidirectional:
+        findings.append(
+            "Unidirectional mismatch at "
+            + ", ".join(f"{c.gene} ({c.direction})" for c in score.unidirectional)
+            + ": one party is homozygous there, so the mismatch exists in one "
+              "direction only.")
+    if haplotypes and relationship != "unrelated":
+        findings.append(haplotypes.summary)
+        findings += haplotypes.notes
+    for result in (hvg, gvh):
+        if result and result.unmapped_alleles:
+            findings.append("No eplet data (loci indeterminate): "
+                            + ", ".join(result.unmapped_alleles) + ".")
+            break
+
+    return HlaMatchReport(
+        transplant="hsct" if hsct else "solid_organ",
+        generated=generated or datetime.now().astimezone().isoformat(timespec="seconds"),
+        settings=list(settings or []), summary=summary, score=score,
+        findings=findings, relationship=relationship,
+        haplotypes=haplotypes if relationship != "unrelated" else None,
+        eplets_hvg=hvg, eplets_gvh=gvh, eplet_source=eplet_source,
+        comments=comments.strip())
+
+
+def match_report_to_pdf(report: HlaMatchReport) -> bytes:
+    """The match report as an A4 PDF (needs reportlab), built in memory."""
+    kit = _PdfKit()
+    pl = kit.pl
+    hsct = report.transplant == "hsct"
+    story = [pl.Paragraph(report.title.replace(" - ", " — "), kit.title),
+             kit.p(f"Generated {report.generated}"), pl.Spacer(1, 6)]
+
+    big = type(kit.body)("big", parent=kit.body, fontSize=13, leading=16,
+                         fontName="Helvetica-Bold")
+    cells = [[kit.p(label, kit.cell) for label, _ in report.summary],
+             [kit.p(value, big) for _, value in report.summary]]
+    story.append(kit.boxed(cells, "#555555",
+                           [kit.width / len(report.summary)] * len(report.summary)))
+
+    if hsct:
+        columns = ["Locus", "Recipient", "Donor", "Shared", "GvH (recipient-only)",
+                   "HvG (donor-only)", "Direction"]
+        widths = [kit.width * f for f in (.09, .18, .18, .15, .15, .13, .12)]
+        rows = [[c.gene, " / ".join(c.recipient) or "-", " / ".join(c.donor) or "-",
+                 " / ".join(c.shared) or "-", ", ".join(c.gvh) or "-",
+                 ", ".join(c.hvg) or "-", c.direction] for c in report.score.comparisons]
+        title = "Allele comparison (both directions)"
+    else:
+        columns = ["Locus", "Recipient", "Donor", "Shared", "Mismatched (donor-only)"]
+        widths = [kit.width * f for f in (.12, .22, .22, .2, .24)]
+        rows = [[c.gene, " / ".join(c.recipient) or "-", " / ".join(c.donor) or "-",
+                 " / ".join(c.shared) or "-", ", ".join(c.hvg) or "-"]
+                for c in report.score.comparisons]
+        title = "Antigen comparison (host-versus-graft)"
+    story += kit.section(title, [kit.grid(columns, rows, widths)])
+    for line in report.findings:
+        story.append(kit.p("• " + line, kit.cell))
+
+    if report.haplotypes and report.haplotypes.shared_per_gene:
+        hap = [[gene, str(n), {2: "both", 1: "one", 0: "none"}[n]]
+               for gene, n in report.haplotypes.shared_per_gene.items()]
+        story += kit.section(f"Haplotype sharing (stated: {report.relationship})", [
+            kit.grid(["Locus", "Shared", "Pattern"], hap,
+                     [kit.width * .2, kit.width * .2, kit.width * .6])])
+
+    if report.eplets_hvg is not None:
+        hvg = {r.locus: r for r in report.eplets_hvg.loci}
+        gvh = {r.locus: r for r in report.eplets_gvh.loci} if report.eplets_gvh else {}
+        loci = list(dict.fromkeys(list(hvg) + list(gvh)))
+        if hsct:
+            columns = ["Locus", "Eplet MM GvH", "Mismatched eplets (recipient-only)",
+                       "Eplet MM HvG", "Mismatched eplets (donor-only)"]
+            widths = [kit.width * f for f in (.08, .16, .3, .16, .3)]
+            rows = []
+            for locus in loci:
+                g, h = gvh.get(locus), hvg.get(locus)
+                rows.append([
+                    locus,
+                    f"{g.eplet_mismatches} ({g.risk})" if g else "-",
+                    (", ".join(g.mismatched_eplets) or "-") if g else "-",
+                    f"{h.eplet_mismatches} ({h.risk})" if h else "-",
+                    (", ".join(h.mismatched_eplets) or "-") if h else "-"])
+        else:
+            columns = ["Locus", "Antigen MM", "Eplet MM", "Risk", "Mismatched eplets"]
+            widths = [kit.width * f for f in (.1, .12, .1, .14, .54)]
+            rows = [[r.locus, str(r.antigen_mismatches), str(r.eplet_mismatches),
+                     r.risk, ", ".join(r.mismatched_eplets) or "-"]
+                    for r in report.eplets_hvg.loci]
+        story += kit.section("Eplet (epitope) comparison", [
+            kit.grid(columns, rows, widths),
+            kit.p("A donor eplet is a mismatch only if the recipient carries it on "
+                  "none of their own alleles of the same HLA class (HLAMatchmaker "
+                  "principle); GvH applies the same rule with the parties swapped. "
+                  f"Eplet table: {report.eplet_source or 'not stated'}. Risk "
+                  "cut-offs are illustrative, not locally validated.", kit.cell)])
+
+    story += kit.section("Settings", [kit.grid(
+        ["Setting", "Value"], [list(s) for s in report.settings],
+        [kit.width * 0.35, kit.width * 0.65])])
+    story += kit.section("Comments", [kit.p(report.comments or "None.")])
+    story += [pl.Spacer(1, 18), kit.p("Reviewed by: ______________________    "
+                                      "Date: ______________", kit.body),
+              pl.Spacer(1, 8), kit.p(report.disclaimer, kit.cell)]
+    return kit.build(story, report.title, f"{report.title} - generated {report.generated}")
+
+
+# ---------------------------------------------------------------------------
 # 5. Synthetic demonstration
 # ---------------------------------------------------------------------------
 

@@ -39,9 +39,10 @@ of the reasoning, and exports a signed-off-ready PDF and XML report.
 - **Match grade.** Solid organ: HvG antigen mismatches (A/B/DR 0–6). HSCT:
   bidirectional allele match grade (8/8, 10/10, 12/12). Eplet mismatch and an
   antibody-eplet analysis with the lab's HLA Eplet Registry table.
-- **Reports.** Crossmatch report (PDF + XML) and HLA typing report (PDF, with
-  cPRA entered by the user), each stamped with the software version and the
-  reference data used.
+- **Reports.** Crossmatch report (PDF + XML), HLA typing report (PDF, with
+  cPRA entered by the user) and HLA match report (PDF: donor vs recipient
+  typing for HSCT or solid organ, with an optional eplet comparison), each
+  stamped with the software version and the reference data used.
 
 ## Privacy by design
 
