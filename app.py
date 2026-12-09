@@ -76,6 +76,12 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     HSCT_LOCI_10,
     HSCT_LOCI_12,
     DEFAULT_MFI_CUTOFF,
+    DEFAULT_BORDERLINE,
+    BORDERLINE_POSITIVE,
+    BORDERLINE_NEGATIVE,
+    MfiCutoffs,
+    parse_cutoff_table,
+    borderline_antibodies,
     SerologyUnavailable,
     use_builtin_serology,
     use_imgt_serology,
@@ -324,11 +330,19 @@ with st.sidebar:
         match_level = "antigen"
 
     st.markdown("### 2 · Analysis")
-    mfi_cutoff = st.slider(
+    default_cutoff = st.slider(
         "MFI cutoff for unacceptable antigens",
         min_value=500, max_value=15000, value=DEFAULT_MFI_CUTOFF, step=500,
         help="Antibody specificities at or above this MFI define the "
-             "recipient's unacceptable antigens.")
+             "recipient's unacceptable antigens. A per-locus table in "
+             "⚙ Reference overrides it for the loci it lists.")
+    borderline_pct = st.slider(
+        "Borderline zone (± % of the cutoff)", min_value=0, max_value=50,
+        value=round(DEFAULT_BORDERLINE * 100), step=5,
+        help="Beads this close to their cutoff are marked BORDERLINE for review. "
+             "It never changes a call: above the cutoff is still positive. A "
+             "donor-specific antibody just under the cutoff is listed instead "
+             "of passing silently. 0 turns the zone off.")
     chain_mode = st.radio(
         "DQ / DP antibodies", ["separate", "complex"],
         format_func={"separate": "Each chain separately",
@@ -519,7 +533,9 @@ def typing_table(parties: list[tuple[str, list[str]]], mode: str,
 # --- defaults -------------------------------------------------------------
 UPLOAD_TYPES = ["csv", "tsv", "txt", "xlsx", "pdf"]
 DEFAULT_DONOR = "A*02:01\nA*24:02\nB*07:02\nB*08:01\nDRB1*03:01\nDQB1*02:01"
-DEFAULT_ANTIBODIES = "B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3800\nB8,1500"
+# DQ2 sits in the borderline zone above 3000 and B8 just under it, so the
+# example shows both marks with the default cutoff and +/-20 % zone.
+DEFAULT_ANTIBODIES = "B7,11200\nB5,9300\nDR7,6100\nA24,4200\nDQ2,3400\nB8,2700"
 DEFAULT_RECIPIENT = ("A*01:01\nA*23:01\nB*44:02\nB*35:01\n"
                      "DRB1*01:01\nDRB1*15:01\nDQB1*06:02")
 DEMO_INPUTS = {"donor_text": ("Donor typing", DEFAULT_DONOR),
@@ -919,6 +935,64 @@ def eplet_reference() -> tuple[dict, str]:
     return {}, "none"
 
 
+# A SYNTHETIC example of a lab's per-locus cutoff table: the values only show
+# the format. Real cutoffs come from the laboratory's SOP and validation.
+CUTOFF_EXAMPLE = ("Locus,MFI cutoff\n"
+                  "A,2000\nB,2000\nC,3000\n"
+                  "DR,3000\nDR51/52/53,4000\n"
+                  "DQ,5000\nDQA1,5000\n"
+                  "DP,4000\nDPA1,4000\n")
+
+
+def cutoff_reference() -> tuple[dict[str, int], str]:
+    """The lab's MFI cutoff per locus, if it has one, and how to describe it."""
+    st.markdown("#### MFI cutoff per locus (optional)")
+    hint("Your SOP's cutoff for each locus: two columns, locus and MFI "
+         "(<span class='mono'>A | 2000</span>, <span class='mono'>DQ | 5000</span>). "
+         "Accepted: A, B, C (Cw), DR, DR51/52/53, DQ, DQA1, DP, DPA1, Class I, "
+         "Class II, Default. A locus not in the table uses the sidebar cutoff.")
+    source = st.radio(
+        "Cutoff", ["none", "upload", "example"], horizontal=True,
+        index=remembered("cutoff"),
+        format_func={"none": "One cutoff (sidebar)", "upload": "Upload a table",
+                     "example": "Example table (illustrative)"}.get,
+        key="cutoff_source")
+    if source != "upload":
+        reference_hidden("cutoff")
+    if source == "none":
+        return {}, ""
+    if source == "upload":
+        kept = kept_reference("cutoff", st.file_uploader(
+            "Cutoff table file", type=UPLOAD_TYPES, key="cutoff_file"))
+        if not kept:
+            st.download_button("Download a template (CSV)", CUTOFF_EXAMPLE,
+                               "mfi_cutoff_template.csv", "text/csv")
+            return {}, ""
+        cutoff_file = kept[0]
+        signature = (cutoff_file.name, cutoff_file.size)
+        if st.session_state.get("_cutoff_sig") != signature:
+            try:
+                st.session_state["cutoff_table"] = parse_cutoff_table(read_rows(cutoff_file))
+            except ValueError as exc:
+                st.session_state["cutoff_table"] = ({}, [str(exc)])
+            st.session_state["_cutoff_sig"] = signature
+        table, problems = st.session_state["cutoff_table"]
+        label = f"uploaded: {cutoff_file.name}"
+    else:
+        table, problems = parse_cutoff_table(sniff_rows(CUTOFF_EXAMPLE))
+        label = "example table (illustrative, not an SOP)"
+        st.warning("Example values that only show the format. Use your "
+                   "laboratory's validated cutoffs for a patient.")
+    if not table:
+        st.error("No locus cutoffs found in that file.")
+    else:
+        st.dataframe([{"Locus": k, "MFI cutoff": v} for k, v in table.items()],
+                     hide_index=True, width=320)
+    for problem in problems:
+        st.warning(md_safe(problem))
+    return table, label
+
+
 def bead_lot_reference():
     """The Luminex kit's lot file (bead region → specificity) and its file
     name, or (None, "none")."""
@@ -1039,7 +1113,7 @@ with tab_ref:
                     if kept:
                         save_reference_files(
                             kind, [(f.name, f.getvalue()) for f in kept], REF_DIR)
-        hint("WMDA, eplet, NMDP and bead-lot files only — never patient files. "
+        hint("WMDA, eplet, NMDP, bead-lot and cutoff files only — never patient files. "
              "Saved in <span class='mono'>" + html.escape(REF_DIR) + "</span>; "
              "unticking deletes the saved copies.")
     with st.container(border=True):
@@ -1047,11 +1121,30 @@ with tab_ref:
     with st.container(border=True):
         eplet_table, eplet_label = eplet_reference()
     with st.container(border=True):
+        cutoff_table, cutoff_label = cutoff_reference()
+    with st.container(border=True):
         mac_reference()
     with st.container(border=True):
         bead_map, bead_lot_label = bead_lot_reference()
 
+# Every stage below compares MFI through this one object.
+mfi_cutoff = MfiCutoffs.from_table(cutoff_table, default_cutoff,
+                                   borderline_pct / 100, cutoff_label)
+
+
+def cutoff_text() -> str:
+    """'MFI ≥ 3000', or 'MFI ≥ the locus cutoff' with a cutoff table."""
+    return ("MFI ≥ the locus cutoff" if mfi_cutoff.per_locus
+            else f"MFI ≥ {mfi_cutoff.default}")
+
 with reference_status:
+    st.markdown(
+        '<p class="ref"><b>MFI cutoff</b><br>'
+        + (f"{len(mfi_cutoff.by_locus)} loci from the table, others "
+           f"{mfi_cutoff.default}<br>{html.escape(cutoff_label)}"
+           if mfi_cutoff.per_locus else str(mfi_cutoff.default))
+        + f'<br>borderline {html.escape(mfi_cutoff.zone_text())}</p>',
+        unsafe_allow_html=True)
     st.markdown(
         f'<p class="ref"><b>Serology</b><br>{html.escape(serology_source())}</p>'
         f'<p class="ref"><b>Eplet table</b><br>{html.escape(eplet_label)}</p>'
@@ -1075,7 +1168,9 @@ def antibody_file_tab() -> None:
                                key="ab_file")
 
     def parse_antibodies(rows):
-        cutoff = mfi_cutoff if import_positives_only else None
+        # "Positives only" keeps the borderline zone under the cutoff too, so a
+        # bead just below it can still be listed as near the cutoff.
+        cutoff = mfi_cutoff.lowered() if import_positives_only else None
         st.session_state["ab_import"] = ("ok", parse_antibody_table(rows, cutoff))
         # The eplet analysis needs every bead, negatives included.
         st.session_state["ab_full"] = parse_antibody_table(rows, None)
@@ -1179,8 +1274,10 @@ def luminex_raw_tab() -> None:
 
     for problem in run_qc(beads, bead_map):
         st.warning(f"QC — {problem}")
-    call = beads_to_antibodies(beads, value_kind, mfi_cutoff)
-    st.success(f"**{len(call.antibodies)}** specificities at or above {mfi_cutoff}")
+    call = beads_to_antibodies(beads, value_kind, mfi_cutoff.lowered())
+    st.success(f"**{len(call.antibodies)}** specificities at or above the cutoff"
+               + (" or within its borderline zone" if mfi_cutoff.borderline else "")
+               + f" ({mfi_cutoff})")
     if call.antibodies:
         st.dataframe([{"Antigen": a.specificity, value_kind.upper(): a.mfi}
                       for a in call.antibodies], width="stretch", hide_index=True)
@@ -1496,7 +1593,8 @@ with status_strip:
     st.markdown(
         '<div class="flow">'
         + stage("① Data", data_value, data_css) + '<span class="arrow">→</span>'
-        + stage("② Review", f"Cutoff {mfi_cutoff} · "
+        + stage("② Review", f"Cutoff {mfi_cutoff.default}"
+                + (" + locus table" if mfi_cutoff.per_locus else "") + " · "
                 + ("HSCT " + grade if transplant == "hsct" else "Solid organ"), "ok"
                 if analysis else "") + '<span class="arrow">→</span>'
         + stage("③ Result", result_value, css) + '<span class="arrow">→</span>'
@@ -1520,20 +1618,43 @@ def crossmatch_section(a: Analysis) -> None:
                         + (html.escape(", ".join(a.result.donor_antigens)) or "—")
                         + "</b></p>", unsafe_allow_html=True)
     facts_right.markdown('<p class="factline">Unacceptable antigens '
-                         f'(MFI ≥ {mfi_cutoff})<br><b class="mono">'
+                         + html.escape(f"({cutoff_text()})") + '<br><b class="mono">'
                          + (html.escape(", ".join(vendor_name(u) for u in sorted(a.ua)))
                             or "none")
                          + "</b></p>", unsafe_allow_html=True)
     st.markdown("#### Donor-specific antibodies (DSA)")
+    borderline = {(h.donor_antigen, h.matched_specificity) for h in a.result.borderline_hits}
     if a.result.hits:
         st.dataframe([{
             "Donor antigen": h.donor_antigen,
             "Antibody": "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
             "MFI": h.mfi,
+            "Cutoff": mfi_cutoff.for_spec(h.matched_specificity),
             "Match": h.match_level,
+            "Borderline": ("⚠ " + BORDERLINE_POSITIVE
+                           if (h.donor_antigen, h.matched_specificity) in borderline else ""),
         } for h in a.result.hits], width="stretch", hide_index=True)
     else:
         st.info("No donor-specific antibodies above the cutoff.")
+    if a.result.borderline_hits:
+        st.warning("**Borderline DSA** — only just above the cutoff: "
+                   + md_safe(", ".join(f"anti-{vendor_name(h.matched_specificity)} ({h.mfi})"
+                                       for h in a.result.borderline_hits))
+                   + ". The call stands; review before relying on it.")
+    if a.result.near_cutoff:
+        st.warning("**Donor-specific antibody just under the cutoff** (not called "
+                   "positive): " + md_safe(", ".join(
+                       f"donor {h.donor_antigen} vs anti-{vendor_name(h.matched_specificity)} "
+                       f"({h.mfi}, cutoff {mfi_cutoff.for_spec(h.matched_specificity)})"
+                       for h in a.result.near_cutoff)))
+    zone = borderline_antibodies(a.recipient.antibodies, mfi_cutoff)
+    if zone:
+        with st.expander(f"Antibodies in the borderline zone ({len(zone)}) — "
+                         f"{mfi_cutoff.zone_text()}"):
+            st.dataframe([{"Antibody": vendor_name(ab.specificity), "MFI": ab.mfi,
+                           "Cutoff": cut, "Zone": z,
+                           "Called": "positive" if z == BORDERLINE_POSITIVE else "negative"}
+                          for ab, z, cut in zone], width="stretch", hide_index=True)
     if a.result.unmapped_alleles:
         st.warning("Unmapped donor typing (indeterminate): "
                    + md_safe(", ".join(a.result.unmapped_alleles))
@@ -1831,7 +1952,9 @@ def report_settings() -> list[tuple[str, str]]:
         ("Transplant type", "HSCT" if transplant == "hsct" else "Solid organ"),
         ("Donor relationship", relationship.capitalize()),
         ("Match grade" if transplant == "hsct" else "Loci compared", grade),
-        ("MFI cutoff", str(mfi_cutoff)),
+        ("MFI cutoff", mfi_cutoff.describe()),
+        ("Cutoff table", mfi_cutoff.source or "none (one cutoff)"),
+        ("Borderline zone", mfi_cutoff.zone_text()),
         ("DQ / DP antibodies", {"separate": "each chain separately",
                                 "complex": "heterodimer (both chains)"}[chain_mode]),
         ("Serology source", serology_source()),
@@ -1953,8 +2076,8 @@ def typing_report_tab() -> None:
                 placeholder="e.g. OPTN cPRA calculator, entered 2026-12-03")
             positives = [a for a in load_antibodies_from_csv(
                 "specificity,mfi\n" + st.session_state.get("antibody_text", "").strip())
-                if a.mfi >= mfi_cutoff]
-            st.caption(f"Unacceptable antigens (MFI ≥ {mfi_cutoff}), to enter in "
+                if mfi_cutoff.positive(a.specificity, a.mfi)]
+            st.caption(f"Unacceptable antigens ({cutoff_text()}), to enter in "
                        "the calculator:")
             st.code(", ".join(vendor_name(a.specificity) for a in positives) or "none",
                     language=None)
@@ -1967,7 +2090,7 @@ def typing_report_tab() -> None:
                   ("NMDP code table", mac_table().label if mac_table() else "none loaded")]
         + ([("Donor type", "Deceased" if deceased_donor() else "Living")]
            if party == "Donor" else [])
-        + ([("MFI cutoff", str(mfi_cutoff))] if party == "Recipient" else [])
+        + ([("MFI cutoff", mfi_cutoff.describe())] if party == "Recipient" else [])
         + ([("Input data", "BUILT-IN EXAMPLE DATA")]
            if any(st.session_state.get(k) == d and k in (f"{slug}_text", "antibody_text")
                   for k, (_, d) in DEMO_INPUTS.items()) else []),
@@ -2033,7 +2156,7 @@ DEMO-S1,A1 (A*01:01),4100
 ,A2 (A*02:01),400
 ,B51 (B*51:01),5100
 ,B57 (B*57:01),7000
-,B44 (B*44:02),800
+,B44 (B*44:02),2700
 ,B7 (B*07:02),700
 ,B62 (B*15:01),3900
 ,Cw7 (C*07:01),3200
@@ -2088,10 +2211,11 @@ def basis_links(keys: list[str]) -> str:
 
 
 def review_row(label: str, mfi, tag: str, verdict: str, reasons: list[str],
-               refs: list[str], extra: list[str] = ()) -> list[str]:
+               refs: list[str], extra: list[str] = (), borderline: bool = False) -> list[str]:
     esc = html.escape
+    mark = '<br><span class="tag possible">borderline</span>' if borderline else ""
     return ([f'<td class="b">{esc(c)}</td>' for c in extra]
-            + [f'<td class="b">{esc(label)}</td>', f'<td class="n">{esc(str(mfi))}</td>',
+            + [f'<td class="b">{esc(label)}</td>', f'<td class="n">{esc(str(mfi))}{mark}</td>',
                f'<td><span class="tag {tag}">{esc(verdict)}</span></td>',
                f'<td>{esc(" ".join(reasons) or "—")}'
                f'<div class="basis">{basis_links(refs)}</div></td>'])
@@ -2162,7 +2286,7 @@ def references_panel(keys: list[str] | None = None) -> None:
 def use_screen_sample(sample, recipient: list[str], donor: list[str]) -> None:
     """Hand one sample (and its typings) to the crossmatch workflow."""
     chosen = sample.panel.antibodies if not import_positives_only \
-        else sample.positives(mfi_cutoff)
+        else sample.positives(mfi_cutoff.lowered())
     converted, _ = antibodies_for_crossmatch(AntibodyImport(antibodies=chosen))
     st.session_state["panel"] = sample.panel
     loaded = {"antibody_text": "\n".join(f"{a.specificity},{a.mfi}" for a in converted)}
@@ -2223,8 +2347,7 @@ def screening_tab() -> None:
         eplet_table=eplet_table or None, eplet_source=eplet_label)
         for s in imported.samples}
 
-    st.markdown(f"#### {len(imported.samples)} sample(s) — positive at MFI ≥ "
-                f"{mfi_cutoff}")
+    st.markdown(f"#### {len(imported.samples)} sample(s) — positive at {cutoff_text()}")
     rows = []
     for s in imported.samples:
         positives, review = s.positives(mfi_cutoff), reviews[s.number]
@@ -2233,6 +2356,8 @@ def screening_tab() -> None:
             "Strongest MFI": positives[0].mfi if positives else None,
             "Positive beads (MFI)": ", ".join(f"{a.label} {a.mfi}" for a in positives)
             or "none",
+            "Borderline": (f"{sum(bool(b.borderline) for b in review.beads)} above · "
+                           f"{len(review.near)} below") if mfi_cutoff.borderline else "off",
             "Likely FP": review.count(FP_LIKELY),
             "Possible FP": review.count(FP_POSSIBLE),
             "Typing entered": "✓" if review.recipient_typed else "",
@@ -2305,18 +2430,27 @@ def screening_tab() -> None:
         if review.beads:
             review_table(["Bead", "MFI", "Review", "Reason and published basis"], [
                 review_row(f"{b.label} · {b.hla_class}", b.mfi, VERDICT_TAG[b.verdict],
-                           b.verdict, b.reasons, b.refs) for b in review.beads])
+                           b.verdict, b.reasons, b.refs, borderline=bool(b.borderline))
+                for b in review.beads])
         else:
-            st.info(f"No bead at or above MFI {mfi_cutoff}.")
+            st.info(f"No bead at {cutoff_text()}.")
+        if review.near:
+            st.warning("**Just under the cutoff** (borderline negative, not called "
+                       "positive): " + md_safe(", ".join(
+                           f"{label} {mfi} (cutoff {cut})" for label, mfi, cut in review.near)))
         if review.donor_typed:
             st.markdown("##### Donor-specific antibodies — allele-level review")
             if review.dsa:
                 review_table(["Donor", "Antibody", "MFI", "Review", "Reason and published basis"], [
                     review_row(d.antibody, d.mfi or "—", DSA_TAG[d.verdict], d.verdict,
-                               d.reasons, d.refs, extra=[d.donor_entry])
+                               d.reasons, d.refs, extra=[d.donor_entry],
+                               borderline=bool(d.borderline))
                     for d in review.dsa])
             else:
                 st.success("No antibody at or above the cutoff meets the donor.")
+            if review.near_dsa:
+                st.warning("**Donor-specific antibody just under the cutoff** (not "
+                           "called): " + md_safe(", ".join(review.near_dsa)))
             if review.unmapped_donor:
                 st.caption("Donor entries without serology (not compared): "
                            + md_safe(", ".join(review.unmapped_donor)))
@@ -2334,7 +2468,9 @@ def screening_tab() -> None:
     st.markdown("##### Screening report")
     st.text_area("Comments for the screening report", key="screen_comments", height=80,
                  placeholder="Reviewer's comments — no patient identifiers")
-    settings = [("Software", _engine.SOFTWARE), ("MFI cutoff", str(mfi_cutoff)),
+    settings = [("Software", _engine.SOFTWARE), ("MFI cutoff", mfi_cutoff.describe()),
+                ("Cutoff table", mfi_cutoff.source or "none (one cutoff)"),
+                ("Borderline zone", mfi_cutoff.zone_text()),
                 ("Eplet table", eplet_label if eplet_table else "none"),
                 ("Serology source", serology_source()),
                 ("Sample IDs", "not included; samples numbered in file order")]

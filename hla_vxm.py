@@ -753,11 +753,11 @@ def _mac_serology(name: str) -> SerologyCall:
 # Reference files kept on this computer (desktop app, opt-in)
 # ---------------------------------------------------------------------------
 # The desktop app can remember the lab's REFERENCE files (WMDA release, eplet
-# table, NMDP code table, bead lot file) between launches, when the user
-# turns this on. Never patient files: only these four kinds are accepted.
+# table, NMDP code table, bead lot file, MFI cutoff table) between launches,
+# when the user turns this on. Never patient files: only these kinds are accepted.
 # The web app never calls this (a hosted server is shared by every user).
 
-REFERENCE_KINDS = ("wmda", "eplet", "mac", "lot")
+REFERENCE_KINDS = ("wmda", "eplet", "mac", "lot", "cutoff")
 _REMEMBER_MARK = "remember-on"
 
 
@@ -902,6 +902,11 @@ class CrossmatchResult:
     # Read-but-not-blocking findings: assumed serology, null alleles.
     serology_notes: list[str] = field(default_factory=list)
     serology_source: str = ""
+    # Borderline zone (never changes the call): hits whose antibody sits just
+    # above its cutoff, and donor-specific antibodies just UNDER it.
+    borderline_hits: list[CrossmatchHit] = field(default_factory=list)
+    near_cutoff: list[CrossmatchHit] = field(default_factory=list)
+    cutoffs: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1076,18 +1081,209 @@ def antibody_targets(specificity: str,
     return targets, unconverted
 
 
+# ---------------------------------------------------------------------------
+# 2a. MFI cutoffs: one number, or a lab's table per locus, and a borderline zone
+# ---------------------------------------------------------------------------
+# Many labs set a cutoff per locus (DQ and DP beads behave differently from
+# class I) instead of one number. The table is the lab's SOP; we only apply
+# it. The borderline zone (e.g. +/-20 % of the cutoff) never changes a call:
+# a bead in it is marked so a reviewer looks at it twice, and a donor-specific
+# antibody just under the cutoff is listed rather than silently negative.
+
+CUTOFF_LOCI = ("A", "B", "C", "DRB1", "DRB3", "DRB4", "DRB5",
+               "DQB1", "DQA1", "DPB1", "DPA1")
+CUTOFF_CLASSES = ("Class I", "Class II")
+DEFAULT_BORDERLINE = 0.20
+BORDERLINE_POSITIVE = "borderline positive"   # at or above the cutoff, within the zone
+BORDERLINE_NEGATIVE = "borderline negative"   # under the cutoff, within the zone
+
+# Names a lab may write in its cutoff table -> the key used here.
+_CUTOFF_ALIASES = {
+    "A": "A", "B": "B", "C": "C", "CW": "C",
+    "DR": "DRB1", "DRB1": "DRB1", "DR52": "DRB3", "DRB3": "DRB3",
+    "DR53": "DRB4", "DRB4": "DRB4", "DR51": "DRB5", "DRB5": "DRB5",
+    "DQ": "DQB1", "DQB": "DQB1", "DQB1": "DQB1", "DQA": "DQA1", "DQA1": "DQA1",
+    "DP": "DPB1", "DPB": "DPB1", "DPB1": "DPB1", "DPA": "DPA1", "DPA1": "DPA1",
+    "CLASS I": "Class I", "I": "Class I", "CLASS 1": "Class I",
+    "CLASS II": "Class II", "II": "Class II", "CLASS 2": "Class II",
+    "DEFAULT": "default", "ALL": "default", "OTHER": "default",
+}
+# One row may name several keys.
+_CUTOFF_GROUPS = {
+    "DR51/52/53": ("DRB3", "DRB4", "DRB5"), "DRB3/4/5": ("DRB3", "DRB4", "DRB5"),
+    "DRB345": ("DRB3", "DRB4", "DRB5"),
+}
+_SERO_LOCUS_RE = re.compile(r"^(?:HLA-)?(DR|DQ|DP|Cw|A|B|C)w?(\d+)", re.IGNORECASE)
+_DR_SERO_GENE = {"51": "DRB5", "52": "DRB3", "53": "DRB4"}
+
+
+def specificity_locus(specificity: str) -> str | None:
+    """The cutoff key for one antibody, bead or crossmatch target.
+
+    'B52 (B*52:01)' -> 'B', 'Cw17' -> 'C', 'DR52' -> 'DRB3', 'DQ2' -> 'DQB1',
+    'DQA5' -> 'DQA1', 'DP23' -> 'DPB1'. A DQ/DP heterodimer bead
+    ('DQA1*05:01/DQB1*02:01') follows its BETA chain, as the vendor names it.
+    """
+    text = specificity.strip()
+    if DIMER_JOIN in text:
+        text = text.split(DIMER_JOIN)[-1]
+    alleles = ALLELE_RE.findall(text)
+    if alleles:
+        genes = [normalize_allele(a).partition("*")[0] for a in alleles]
+        gene = next((g for g in genes if g in ("DQB1", "DPB1")), genes[0])
+        return gene if gene in CUTOFF_LOCI else None
+    first = text.split()[0] if text.split() else ""
+    shorthand = allele_level_shorthand(first)
+    if shorthand:
+        return shorthand.partition("*")[0]
+    m = _SERO_LOCUS_RE.match(first)
+    if not m:
+        return None
+    prefix, number = m.group(1).upper(), m.group(2)
+    if prefix == "DR":
+        return _DR_SERO_GENE.get(number, "DRB1")
+    return {"CW": "C", "DQ": "DQB1", "DP": "DPB1"}.get(prefix, prefix)
+
+
+@dataclass
+class MfiCutoffs:
+    """The cutoff for each antibody: per locus, per class, else the default."""
+    default: int = DEFAULT_MFI_CUTOFF
+    by_locus: dict[str, int] = field(default_factory=dict)   # keys: CUTOFF_LOCI / CUTOFF_CLASSES
+    borderline: float = 0.0          # 0.2 = a zone of +/-20 % around each cutoff
+    source: str = ""                 # e.g. "uploaded table cutoffs.csv"
+
+    @classmethod
+    def from_table(cls, table: dict[str, int], default: int = DEFAULT_MFI_CUTOFF,
+                   borderline: float = 0.0, source: str = "") -> "MfiCutoffs":
+        """A parsed table; its 'default' row, if any, replaces `default`."""
+        rows = dict(table)
+        return cls(rows.pop("default", default), rows, borderline, source)
+
+    def for_spec(self, specificity: str) -> int:
+        locus = specificity_locus(specificity)
+        if locus in self.by_locus:
+            return self.by_locus[locus]
+        if locus:
+            group = "Class I" if locus in ("A", "B", "C") else "Class II"
+            if group in self.by_locus:
+                return self.by_locus[group]
+        return self.default
+
+    def positive(self, specificity: str, mfi: float) -> bool:
+        return mfi >= self.for_spec(specificity)
+
+    def zone(self, specificity: str, mfi: float) -> str:
+        """'' outside the zone, else BORDERLINE_POSITIVE / BORDERLINE_NEGATIVE."""
+        if self.borderline <= 0:
+            return ""
+        cut = self.for_spec(specificity)
+        if cut <= mfi < cut * (1 + self.borderline):
+            return BORDERLINE_POSITIVE
+        if cut * (1 - self.borderline) <= mfi < cut:
+            return BORDERLINE_NEGATIVE
+        return ""
+
+    def lowered(self) -> "MfiCutoffs":
+        """Every cutoff moved to the bottom of its borderline zone (no zone)."""
+        factor = 1 - self.borderline
+        return MfiCutoffs(round(self.default * factor),
+                          {k: round(v * factor) for k, v in self.by_locus.items()},
+                          0.0, self.source)
+
+    @property
+    def per_locus(self) -> bool:
+        return bool(self.by_locus)
+
+    def describe(self) -> str:
+        """'3000' or '3000 (A 2000, DQB1 5000)'; the borderline zone separately."""
+        if not self.by_locus:
+            return str(self.default)
+        order = list(CUTOFF_LOCI) + list(CUTOFF_CLASSES)
+        parts = [f"{k} {self.by_locus[k]}" for k in order if k in self.by_locus]
+        return f"{self.default} default ({', '.join(parts)})"
+
+    def zone_text(self) -> str:
+        return (f"±{round(self.borderline * 100)}% of the cutoff"
+                if self.borderline > 0 else "off")
+
+    def __str__(self) -> str:
+        return self.describe()
+
+
+def as_cutoffs(cutoff: "int | float | MfiCutoffs | None") -> MfiCutoffs:
+    """Accept a plain number (the historical argument) or MfiCutoffs."""
+    if isinstance(cutoff, MfiCutoffs):
+        return cutoff
+    return MfiCutoffs(DEFAULT_MFI_CUTOFF if cutoff is None else int(cutoff))
+
+
+def parse_cutoff_table(rows: list[list[str]]) -> tuple[dict[str, int], list[str]]:
+    """A lab's cutoff table (locus, MFI) -> ({key: cutoff}, problems).
+
+    Accepts 'A', 'Cw', 'DR', 'DR51/52/53', 'DQ', 'DQA1', 'DP', 'Class II',
+    'Default' and similar. A row that cannot be read is listed in `problems`,
+    never dropped quietly: a missing locus would fall back to the default.
+    """
+    table: dict[str, int] = {}
+    problems: list[str] = []
+    for n, row in enumerate(rows, start=1):
+        cells = [c.strip() for c in row if c and c.strip()]
+        if not cells:
+            continue
+        name = re.sub(r"\s+", " ", cells[0].upper().replace("HLA-", "")).strip()
+        number = next((c for c in cells[1:]
+                       if re.fullmatch(r"\d[\d,]*(\.\d+)?", c.replace(" ", ""))), None)
+        if number is None:
+            if n == 1 or name in ("LOCUS", "GENE", "LOCI"):
+                continue                       # header row
+            problems.append(f"Row {n}: no MFI value for '{cells[0]}'")
+            continue
+        keys = _CUTOFF_GROUPS.get(name.replace(" ", ""))
+        if keys is None:
+            key = _CUTOFF_ALIASES.get(name)
+            if key is None:
+                problems.append(f"Row {n}: unknown locus '{cells[0]}'")
+                continue
+            keys = (key,)
+        value = round(float(number.replace(",", "").replace(" ", "")))
+        if value <= 0:
+            problems.append(f"Row {n}: cutoff must be above 0 ('{cells[0]}')")
+            continue
+        for key in keys:
+            if key in table and table[key] != value:
+                problems.append(f"Row {n}: {key} given twice ({table[key]} and "
+                                f"{value}); the first is used")
+                continue
+            table.setdefault(key, value)
+    return table, problems
+
+
+def borderline_antibodies(antibodies: "list[AntibodyResult]",
+                          cutoffs: MfiCutoffs) -> list[tuple["AntibodyResult", str, int]]:
+    """(antibody, zone, its cutoff) for every antibody in the borderline zone."""
+    found = []
+    for ab in antibodies:
+        zone = cutoffs.zone(ab.specificity, ab.mfi)
+        if zone:
+            found.append((ab, zone, cutoffs.for_spec(ab.specificity)))
+    return sorted(found, key=lambda t: -t[0].mfi)
+
+
 def unacceptable_antigens(recipient: Recipient,
-                          mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                          mfi_cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF,
                           chain_mode: str = "separate") -> dict[str, int]:
     """Specificities with antibody MFI at or above the cutoff -> {target: mfi}.
 
     Targets are serologic antigens, or alleles for DQA1/DPA1/DPB1. An allele
     typed as an antibody (B*07:02) is converted; one that cannot be read is
-    kept under its own name so it still shows in the UA list.
+    kept under its own name so it still shows in the UA list. With a cutoff
+    table each antibody is held to its own locus' cutoff.
     """
+    cutoffs = as_cutoffs(mfi_cutoff)
     ua: dict[str, int] = {}
     for ab in recipient.antibodies:
-        if ab.mfi >= mfi_cutoff:
+        if cutoffs.positive(ab.specificity, ab.mfi):
             targets, unconverted = antibody_targets(ab.specificity, chain_mode)
             # keep the strongest MFI if a target appears more than once
             for target in targets + unconverted:
@@ -1142,7 +1338,7 @@ def heterodimer_hits(donor: Donor, ua: dict[str, int]) -> list["CrossmatchHit"]:
 
 def virtual_crossmatch(donor: Donor,
                        recipient: Recipient,
-                       mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                       mfi_cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF,
                        chain_mode: str = "separate") -> CrossmatchResult:
     """Predict the crossmatch by comparing donor antigens to recipient UA.
 
@@ -1202,6 +1398,26 @@ def virtual_crossmatch(donor: Donor,
                                  f"the anti-{target} allele antibody")
 
     result = "POSITIVE" if hits else "NEGATIVE"
+    cutoffs = as_cutoffs(mfi_cutoff)
+    borderline_hits, near = [], []
+    if cutoffs.borderline > 0:
+        # A hit is borderline when the strongest antibody behind its target
+        # is itself in the zone (a clearly positive antibody outranks it).
+        strongest: dict[str, AntibodyResult] = {}
+        for ab in recipient.antibodies:
+            if not cutoffs.positive(ab.specificity, ab.mfi):
+                continue
+            targets, unconverted = antibody_targets(ab.specificity, chain_mode)
+            for target in targets + unconverted:
+                if target not in strongest or ab.mfi > strongest[target].mfi:
+                    strongest[target] = ab
+        borderline_hits = [
+            h for h in hits if h.matched_specificity in strongest
+            and cutoffs.zone(strongest[h.matched_specificity].specificity,
+                             strongest[h.matched_specificity].mfi) == BORDERLINE_POSITIVE]
+        seen = {(h.donor_antigen, h.matched_specificity) for h in hits}
+        lowered = virtual_crossmatch(donor, recipient, cutoffs.lowered(), chain_mode)
+        near = [h for h in lowered.hits if (h.donor_antigen, h.matched_specificity) not in seen]
     return CrossmatchResult(
         donor_id=donor.record_id,
         recipient_id=recipient.record_id,
@@ -1211,6 +1427,9 @@ def virtual_crossmatch(donor: Donor,
         unmapped_alleles=unmapped,
         serology_notes=notes,
         serology_source=serology_source(),
+        borderline_hits=borderline_hits,
+        near_cutoff=near,
+        cutoffs=cutoffs.describe(),
     )
 
 
@@ -1293,7 +1512,7 @@ _REASONS = {
 
 
 def trace_typing(donor: Donor, recipient: Recipient,
-                 mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                 mfi_cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF,
                  chain_mode: str = "separate") -> list[TypingTrace]:
     """One row per donor typing entry: how it reached the antibody list.
 
@@ -1511,7 +1730,7 @@ class EpletCandidate:
 
 @dataclass
 class EpletAnalysis:
-    cutoff: int
+    cutoff: "int | MfiCutoffs"
     candidates: list[EpletCandidate] = field(default_factory=list)
     unexplained: list[str] = field(default_factory=list)    # positive beads
     no_molecular: list[str] = field(default_factory=list)   # beads skipped
@@ -1523,6 +1742,11 @@ class EpletAnalysis:
     @property
     def explaining(self) -> list[EpletCandidate]:
         return [c for c in self.candidates if c.explains]
+
+
+def bead_spec(bead: BeadReading) -> str:
+    """What a bead's cutoff is looked up by: its label, else its alleles."""
+    return bead.label if specificity_locus(bead.label) else "/".join(bead.alleles)
 
 
 def _gene_class(allele: str) -> str:
@@ -1587,10 +1811,11 @@ def beads_from_import(imported: "AntibodyImport") -> tuple[list[BeadReading], li
 def eplet_antibody_analysis(beads: list[BeadReading],
                             table: dict[str, frozenset[str]],
                             recipient_alleles: list[str],
-                            mfi_cutoff: int = DEFAULT_MFI_CUTOFF,
+                            mfi_cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF,
                             donor_alleles: list[str] | None = None) -> EpletAnalysis:
     """Candidate antibody eplets from a full SAB panel (see section notes)."""
     result = EpletAnalysis(mfi_cutoff)
+    cutoffs = as_cutoffs(mfi_cutoff)
 
     self_eplets: set[str] = set()
     for allele in recipient_alleles:
@@ -1614,8 +1839,8 @@ def eplet_antibody_analysis(beads: list[BeadReading],
 
     for hla_class in ("I", "II"):
         panel = [b for b in usable if b.hla_class == hla_class]
-        positive = [b for b in panel if b.mfi >= mfi_cutoff]
-        negative = [b for b in panel if b.mfi < mfi_cutoff]
+        positive = [b for b in panel if cutoffs.positive(bead_spec(b), b.mfi)]
+        negative = [b for b in panel if not cutoffs.positive(bead_spec(b), b.mfi)]
         found: dict[str, EpletCandidate] = {}
         for bead in positive:
             for eplet in bead.eplets - self_eplets:
@@ -1938,6 +2163,20 @@ def interpret(result: CrossmatchResult,
             "No donor-specific antibody above the cutoff. A virtual crossmatch "
             "predicts; it does not replace a physical crossmatch where policy "
             "requires one.")
+    if result.borderline_hits:
+        names = ", ".join(sorted({f"anti-{vendor_name(h.matched_specificity)} ({h.mfi})"
+                                  for h in result.borderline_hits}))
+        lines.append(
+            f"Borderline DSA: {names} is only just above its cutoff. The call "
+            "stands; consider repeat testing or a cell-based crossmatch per "
+            "local policy before relying on it either way.")
+    if result.near_cutoff:
+        names = ", ".join(sorted({f"anti-{vendor_name(h.matched_specificity)} ({h.mfi}) "
+                                  f"vs donor {h.donor_antigen}" for h in result.near_cutoff}))
+        lines.append(
+            f"Donor-specific antibody just UNDER the cutoff: {names}. Not called "
+            "positive, but not clearly absent either; review before calling the "
+            "crossmatch compatible.")
 
     # --- match grade -------------------------------------------------------
     if score.scored:
@@ -2285,7 +2524,7 @@ def align_rows_to_header(rows: list[list[tuple[float, str]]]) -> list[list[str]]
 
 
 def parse_antibody_table(rows: list[list[str]],
-                         mfi_cutoff: int | None = None) -> AntibodyImport:
+                         mfi_cutoff: "int | MfiCutoffs | None" = None) -> AntibodyImport:
     """Pull (specificity, MFI) pairs out of a Luminex/LIS table.
 
     With `mfi_cutoff`, only specificities at or above it are returned — the
@@ -2311,8 +2550,9 @@ def parse_antibody_table(rows: list[list[str]],
         if mfi is None:
             report.skipped.append(SkippedRow(line, raw, f"Unreadable MFI: {mfi_text!r}"))
             return
-        if mfi_cutoff is not None and mfi < mfi_cutoff:
-            report.skipped.append(SkippedRow(line, raw, f"Below cutoff (MFI {mfi})"))
+        if mfi_cutoff is not None and not as_cutoffs(mfi_cutoff).positive(spec, mfi):
+            report.skipped.append(SkippedRow(
+                line, raw, f"Below cutoff (MFI {mfi} < {as_cutoffs(mfi_cutoff).for_spec(spec)})"))
             return
         report.antibodies.append(
             ImportedAntibody(normalize_specificity(spec), mfi, line, molecular))
@@ -3039,7 +3279,7 @@ class AntibodyCall:
 
 def beads_to_antibodies(results: list[BeadResult],
                         value: str = "nbg",
-                        cutoff: int = DEFAULT_MFI_CUTOFF,
+                        cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF,
                         skip_flagged: bool = True) -> AntibodyCall:
     """Positive antigen beads -> antibody specificities, strongest value first.
 
@@ -3053,6 +3293,7 @@ def beads_to_antibodies(results: list[BeadResult],
       true negative look the same in the number alone.
     """
     call = AntibodyCall()
+    cutoffs = as_cutoffs(cutoff)
     strongest: dict[str, int] = {}
     for bead in results:
         if bead.role != "antigen" or not bead.specificity:
@@ -3061,7 +3302,7 @@ def beads_to_antibodies(results: list[BeadResult],
             call.excluded.append(f"{bead.specificity} ({'; '.join(bead.flags)})")
             continue
         number = bead.value(value)
-        if number is None or number < cutoff:
+        if number is None or not cutoffs.positive(bead.specificity, number):
             continue
 
         targets, failed = antibody_targets(bead.specificity)
@@ -3097,7 +3338,7 @@ def run_qc(results: list[BeadResult], bead_map: BeadMap) -> list[str]:
     return problems
 
 
-def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:
+def format_report(res: CrossmatchResult, mfi_cutoff: "int | MfiCutoffs") -> str:
     line = "=" * 60
     out = [line,
            f" VIRTUAL CROSSMATCH   donor {res.donor_id}  x  recipient {res.recipient_id}",
@@ -3113,6 +3354,12 @@ def format_report(res: CrossmatchResult, mfi_cutoff: int) -> str:
                        f"  MFI {h.mfi:>6}  [{h.match_level}]")
     else:
         out.append(" No donor-specific antibodies above cutoff.")
+    for h in res.borderline_hits:
+        out.append(f" ~ Borderline DSA (within the zone above the cutoff): "
+                   f"anti-{h.matched_specificity} MFI {h.mfi}")
+    for h in res.near_cutoff:
+        out.append(f" ~ Just under the cutoff: donor {h.donor_antigen} vs "
+                   f"anti-{h.matched_specificity} MFI {h.mfi}")
     if res.unmapped_alleles:
         out.append(f" ! Unmapped alleles (indeterminate): {', '.join(res.unmapped_alleles)}")
     for note in res.serology_notes:
@@ -3201,7 +3448,7 @@ def build_report(*,
                  donor_typing: list[str],
                  recipient_typing: list[str],
                  antibodies: list[AntibodyResult],
-                 mfi_cutoff: int,
+                 mfi_cutoff: "int | MfiCutoffs",
                  score: MatchScore | None = None,
                  transplant: str = "solid_organ",
                  haplotypes: HaplotypeAssessment | None = None,
@@ -3231,19 +3478,42 @@ def build_report(*,
             "recipient_typing", "Recipient HLA typing",
             ["Typing", "Serology", "Broad", "Status"], typing_rows(recipient_typing)))
 
-    sections.append(ReportSection(
-        "antibodies", f"Recipient antibodies (unacceptable at MFI >= {mfi_cutoff})",
-        ["Specificity", "MFI", "Unacceptable"],
-        [[vendor_name(a.specificity), str(a.mfi), "yes" if a.mfi >= mfi_cutoff else ""]
-         for a in sorted(antibodies, key=lambda a: -a.mfi)]))
+    cutoffs = as_cutoffs(mfi_cutoff)
+    if cutoffs.per_locus:
+        section = ReportSection(
+            "antibodies", "Recipient antibodies (unacceptable at or above the locus cutoff)",
+            ["Specificity", "MFI", "Cutoff", "Unacceptable", "Borderline"],
+            [[vendor_name(a.specificity), str(a.mfi), str(cutoffs.for_spec(a.specificity)),
+              "yes" if cutoffs.positive(a.specificity, a.mfi) else "",
+              cutoffs.zone(a.specificity, a.mfi)]
+             for a in sorted(antibodies, key=lambda a: -a.mfi)])
+    else:
+        section = ReportSection(
+            "antibodies", f"Recipient antibodies (unacceptable at MFI >= {cutoffs.default})",
+            ["Specificity", "MFI", "Unacceptable", "Borderline"],
+            [[vendor_name(a.specificity), str(a.mfi),
+              "yes" if cutoffs.positive(a.specificity, a.mfi) else "",
+              cutoffs.zone(a.specificity, a.mfi)]
+             for a in sorted(antibodies, key=lambda a: -a.mfi)])
+    if cutoffs.borderline > 0:
+        section.notes.append(f"Borderline zone: {cutoffs.zone_text()}. It marks beads "
+                             "for review and never changes a call.")
+    sections.append(section)
 
+    borderline = {(h.donor_antigen, h.matched_specificity) for h in result.borderline_hits}
     dsa = ReportSection(
         "dsa", "Donor-specific antibodies",
-        ["Donor antigen", "Antibody", "MFI", "Match"],
+        ["Donor antigen", "Antibody", "MFI", "Match", "Borderline"],
         [[h.donor_antigen, "anti-" + vendor_name(h.matched_specificity).replace("+", "/"),
-          str(h.mfi), h.match_level] for h in result.hits])
+          str(h.mfi), h.match_level,
+          BORDERLINE_POSITIVE if (h.donor_antigen, h.matched_specificity) in borderline else ""]
+         for h in result.hits])
     if not result.hits:
         dsa.notes.append("No donor-specific antibody above the cutoff.")
+    for h in result.near_cutoff:
+        dsa.notes.append(f"Just under the cutoff ({BORDERLINE_NEGATIVE}): donor "
+                         f"{h.donor_antigen} vs anti-{vendor_name(h.matched_specificity)}"
+                         f" MFI {h.mfi}")
     if result.unmapped_alleles:
         dsa.notes.append("Unmapped donor typing (indeterminate): "
                          + ", ".join(result.unmapped_alleles))
@@ -3490,7 +3760,7 @@ class HlaTypingReport:
     identification: list[tuple[str, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)   # entries not placed in the grid
     antibodies: list[tuple[str, str, int]] = field(default_factory=list)  # class, name, MFI
-    mfi_cutoff: int | None = None
+    mfi_cutoff: "int | MfiCutoffs | None" = None
     cpra: str = ""
     cpra_basis: str = ""
     comments: str = ""
@@ -3515,7 +3785,7 @@ def build_typing_report(party: str, entries: list[str], *,
                         settings: list[tuple[str, str]],
                         identification: list[tuple[str, str]] | None = None,
                         antibodies: list[AntibodyResult] | None = None,
-                        mfi_cutoff: int | None = None,
+                        mfi_cutoff: "int | MfiCutoffs | None" = None,
                         cpra: float | None = None, cpra_basis: str = "",
                         comments: str = "",
                         generated: str | None = None) -> HlaTypingReport:
@@ -3555,7 +3825,7 @@ def build_typing_report(party: str, entries: list[str], *,
     positives: list[tuple[str, str, int]] = []
     if antibodies:
         for a in sorted(antibodies, key=lambda a: -a.mfi):
-            if mfi_cutoff is None or a.mfi >= mfi_cutoff:
+            if mfi_cutoff is None or as_cutoffs(mfi_cutoff).positive(a.specificity, a.mfi):
                 positives.append((antibody_class(a.specificity),
                                   vendor_name(a.specificity), a.mfi))
     return HlaTypingReport(
@@ -3615,7 +3885,11 @@ def typing_report_to_pdf(report: HlaTypingReport) -> bytes:
                        "level. P group: identical protein in that domain.", kit.cell))
 
     if report.party == "Recipient":
-        cutoff = f" (MFI ≥ {report.mfi_cutoff})" if report.mfi_cutoff else ""
+        cutoff = ""
+        if report.mfi_cutoff:
+            cuts = as_cutoffs(report.mfi_cutoff)
+            cutoff = (" (at or above the locus cutoff)" if cuts.per_locus
+                      else f" (MFI ≥ {cuts.default})")
         by_class = {c: [(n, m) for k, n, m in report.antibodies if k == c] for c in ("I", "II")}
         longest = max(len(by_class["I"]), len(by_class["II"]), 1)
         table_rows = []
@@ -4041,6 +4315,12 @@ REFERENCES: dict[str, Reference] = {r.key: r for r in (
               "2015;15(9):2421-30.",
               "10.1111/ajt.13295", "25930984", "Assay limits",
               "MFI is not antibody strength; titration and C1q compared."),
+    Reference("mohammed2026", "Mohammed MT, Liu W, Soliman A, et al. Nanodisc-based "
+              "platform for HLA antibody identification. Adv Funct Mater. "
+              "2026;36(33):e03197.",
+              "10.1002/adfm.202503197", "42730135", "Assay limits",
+              "HLA on beads can be denatured and expose cryptic epitopes, giving false "
+              "positive and false negative reactivity; native HLA in nanodiscs."),
 )}
 REFERENCE_TOPICS = ("Guidelines", "Epitopes and eplets", "False-positive reactivity",
                     "Allele-level DSA", "Assay limits")
@@ -4086,9 +4366,17 @@ class ScreeningSample:
     def name(self) -> str:
         return f"Sample {self.number}"
 
-    def positives(self, cutoff: int) -> list[ImportedAntibody]:
-        return sorted((a for a in self.panel.antibodies if a.mfi >= cutoff),
-                      key=lambda a: -a.mfi)
+    def positives(self, cutoff: "int | MfiCutoffs") -> list[ImportedAntibody]:
+        cutoffs = as_cutoffs(cutoff)
+        return sorted((a for a in self.panel.antibodies
+                       if cutoffs.positive(a.specificity, a.mfi)), key=lambda a: -a.mfi)
+
+    def near_cutoff(self, cutoff: "int | MfiCutoffs") -> list[tuple[ImportedAntibody, int]]:
+        """Beads just UNDER their cutoff (borderline negative), with that cutoff."""
+        cutoffs = as_cutoffs(cutoff)
+        return sorted(((a, cutoffs.for_spec(a.specificity)) for a in self.panel.antibodies
+                       if cutoffs.zone(a.specificity, a.mfi) == BORDERLINE_NEGATIVE),
+                      key=lambda t: -t[0].mfi)
 
 
 @dataclass
@@ -4171,6 +4459,7 @@ class BeadReview:
     refs: list[str]
     pattern: str = ""             # self-allele | self-serology | self-eplets |
                                   # single-bead | unexplained | shared-eplet
+    borderline: str = ""          # BORDERLINE_POSITIVE when just above its cutoff
 
 
 @dataclass
@@ -4181,12 +4470,13 @@ class DsaReview:
     verdict: str
     reasons: list[str]
     refs: list[str]
+    borderline: str = ""          # BORDERLINE_POSITIVE when just above its cutoff
 
 
 @dataclass
 class ScreeningReview:
     sample: str                   # "Sample 3"
-    cutoff: int
+    cutoff: "int | MfiCutoffs"
     beads: list[BeadReview]
     dsa: list[DsaReview] = field(default_factory=list)
     recipient_typed: bool = False
@@ -4194,6 +4484,13 @@ class ScreeningReview:
     eplet_source: str = ""
     notes: list[str] = field(default_factory=list)
     unmapped_donor: list[str] = field(default_factory=list)
+    # Beads just under their cutoff: (label, MFI, cutoff). Not positive, listed.
+    near: list[tuple[str, int, int]] = field(default_factory=list)
+    near_dsa: list[str] = field(default_factory=list)
+
+    @property
+    def cutoffs(self) -> MfiCutoffs:
+        return as_cutoffs(self.cutoff)
 
     def count(self, verdict: str) -> int:
         return sum(b.verdict == verdict for b in self.beads)
@@ -4223,7 +4520,8 @@ def _bead_alleles(item: ImportedAntibody) -> tuple[str, ...]:
     return pair or tuple(normalize_allele(a) for a in ALLELE_RE.findall(source))
 
 
-def review_screening(sample: ScreeningSample, mfi_cutoff: int = DEFAULT_MFI_CUTOFF, *,
+def review_screening(sample: ScreeningSample,
+                     mfi_cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF, *,
                      recipient_alleles: list[str] | None = None,
                      donor_alleles: list[str] | None = None,
                      eplet_table: dict[str, frozenset[str]] | None = None,
@@ -4265,7 +4563,7 @@ def review_screening(sample: ScreeningSample, mfi_cutoff: int = DEFAULT_MFI_CUTO
                 "alloantibody does not react with self HLA: reactivity to a self allele "
                 "on a single antigen bead is typical of antibody to denatured (cryptic) "
                 "HLA on the bead.")
-            refs += ["grenzi2013", "devriese2023", "jucaud2017"]
+            refs += ["grenzi2013", "devriese2023", "jucaud2017", "mohammed2026"]
         elif any(o for _, o in own):
             reasons.append(f"One chain ({_few(o for _, o in own if o)}) is the patient's "
                            "own; an alloantibody would see the other chain.")
@@ -4326,7 +4624,9 @@ def review_screening(sample: ScreeningSample, mfi_cutoff: int = DEFAULT_MFI_CUTO
         elif analysis is None and verdict == FP_NOT_ASSESSED:
             reasons.append("No eplet table loaded: only the self-allele check was made.")
         review.beads.append(BeadReview(item.label, item.specificity, item.mfi, klass,
-                                       verdict, reasons, list(dict.fromkeys(refs)), pattern))
+                                       verdict, reasons, list(dict.fromkeys(refs)), pattern,
+                                       review.cutoffs.zone(item.specificity, item.mfi)))
+    review.near = [(a.label, a.mfi, cut) for a, cut in sample.near_cutoff(mfi_cutoff)]
 
     review.beads.sort(key=lambda b: (_VERDICT_ORDER.index(b.verdict), -b.mfi))
     if not recipient:
@@ -4347,6 +4647,7 @@ def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[st
                 analysis: EpletAnalysis | None,
                 eplet_table: dict[str, frozenset[str]] | None) -> None:
     cutoff = review.cutoff
+    cutoffs = review.cutoffs
     flagged = {b.label: b for b in review.beads if b.verdict in (FP_LIKELY, FP_POSSIBLE)}
     xm = virtual_crossmatch(Donor("donor", donor), Recipient("sample", sample.panel.to_results()),
                             cutoff)
@@ -4367,7 +4668,7 @@ def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[st
     covered: set[str] = set()
     for hit in xm.hits:
         same = [it for it in sample.panel.antibodies if meets(it, hit.matched_specificity)]
-        positive = [it for it in same if it.mfi >= cutoff]
+        positive = [it for it in same if cutoffs.positive(it.specificity, it.mfi)]
         bad = [it for it in positive if it.label in flagged]
         for entry in [d for d in donor if behind(d, hit.donor_antigen)] or [hit.donor_antigen]:
             covered.add(normalize_allele(entry))
@@ -4375,7 +4676,7 @@ def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[st
             two_fields = "*" in entry and ":" in entry
             own = [it for it in same if two_fields and any(
                 ":" in a and alleles_match(a, entry) for a in _bead_alleles(it))]
-            own_pos = [it for it in own if it.mfi >= cutoff]
+            own_pos = [it for it in own if cutoffs.positive(it.specificity, it.mfi)]
             if own_pos:
                 # A single-bead pattern on the donor's OWN allele is what an
                 # allele-specific antibody looks like: a caution, not a doubt.
@@ -4483,6 +4784,11 @@ def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[st
                  f"explain positive bead(s) {_few(beads)} though no bead of the donor's "
                  "antigen is positive. Not in the serologic crossmatch: review."],
                 ["duq2014", "kramer2019"]))
+    for d in review.dsa:
+        if d.mfi and any(h.matched_specificity == d.antibody for h in xm.borderline_hits):
+            d.borderline = BORDERLINE_POSITIVE
+    review.near_dsa = [f"donor {h.donor_antigen} vs anti-{vendor_name(h.matched_specificity)} "
+                       f"(MFI {h.mfi})" for h in xm.near_cutoff]
     review.dsa.sort(key=lambda d: (_DSA_ORDER.index(d.verdict), -d.mfi))
 
 
@@ -4538,22 +4844,31 @@ def screening_report_to_pdf(report: ScreeningReport) -> bytes:
         if review.beads:
             story.append(kit.grid(
                 ["Bead", "MFI", "Class", "Review", "Reason"],
-                [[b.label, str(b.mfi), b.hla_class, b.verdict,
+                [[b.label, str(b.mfi) + ("\n(borderline)" if b.borderline else ""),
+                  b.hla_class, b.verdict,
                   cite(" ".join(b.reasons) or "-", b.refs)] for b in review.beads],
                 [kit.width * f for f in (.17, .08, .08, .15, .52)]))
         else:
-            story.append(kit.p(f"No bead at or above MFI {review.cutoff}."))
+            story.append(kit.p(f"No bead at or above the cutoff ({review.cutoffs})."))
+        if review.near:
+            story.append(kit.p("Just under the cutoff (borderline negative, not called): "
+                               + ", ".join(f"{label} {mfi} (cutoff {cut})"
+                                           for label, mfi, cut in review.near), kit.cell))
         if review.donor_typed:
             story.append(pl.Spacer(1, 6))
             story.append(kit.p("Donor-specific antibodies, reviewed at allele level", kit.head))
             if review.dsa:
                 story.append(kit.grid(
                     ["Donor", "Antibody", "MFI", "Review", "Reason"],
-                    [[d.donor_entry, d.antibody, str(d.mfi or "-"), d.verdict,
+                    [[d.donor_entry, d.antibody,
+                      str(d.mfi or "-") + ("\n(borderline)" if d.borderline else ""), d.verdict,
                       cite(" ".join(d.reasons), d.refs)] for d in review.dsa],
                     [kit.width * f for f in (.13, .13, .07, .16, .51)]))
             else:
                 story.append(kit.p("No antibody at or above the cutoff meets the donor."))
+            for near in review.near_dsa:
+                story.append(kit.p("Donor-specific antibody just under the cutoff "
+                                   "(borderline negative, not called): " + near, kit.cell))
             if review.unmapped_donor:
                 story.append(kit.p("Donor entries without serology (not compared): "
                                    + ", ".join(review.unmapped_donor), kit.cell))

@@ -38,14 +38,16 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 
 ## App layout (`app.py`)
 - Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
-  cutoff, DQ/DP mode, positives only), and the active reference data.
+  cutoff, borderline zone, DQ/DP mode, positives only), and the active
+  reference data.
 - A status strip (Data -> Review -> Result -> Report) above six tabs:
   ① Data (identifiers, typing files, antibody report, Luminex raw),
   ② Review (the three input boxes, typing comparison),
   ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
   Match grade / Eplets), ④ Reports (Crossmatch report: PDF + XML;
   Match report; Typing report), ⑤ Antibody screening (a menu of its own,
-  see below), ⚙ Reference (IMGT WMDA, eplet table, lot file).
+  see below), ⚙ Reference (IMGT WMDA, eplet table, cutoff table, NMDP
+  codes, lot file).
 - Tab labels are short ("④ Reports", "⚙ Reference") so six fit one row at
   1280 px; in-app pointers use the same short names.
 - The stage tabs sit in `st.container(key="stage_tabs")` and the CSS
@@ -66,7 +68,7 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 ## Domain logic (so edits stay correct)
 - A donor allele (e.g. `A*02:01`) maps to a serologic antigen (`A2`).
 - The recipient's "unacceptable antigens" (UA) are the antibody specificities
-  with MFI >= the cutoff (default 3000).
+  with MFI >= the cutoff (default 3000), or >= their locus cutoff (below).
 - Crossmatch is POSITIVE if a donor antigen is directly in the UA set, OR its
   broad parent is in the UA set (a broad-reactive antibody covers its splits).
   A split-specific antibody does NOT flag a sibling split.
@@ -113,12 +115,12 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   globals: Streamlit sessions are threads of one process, and a global let
   one user's uploaded files decide another user's crossmatch. The app sets
   both on every run before computing.
-- Reference uploads (WMDA, eplet, NMDP, bead lot) are KEPT for the session
+- Reference uploads (WMDA, eplet, NMDP, bead lot, MFI cutoff table) are KEPT for the session
   (`kept_reference` in app.py): a file_uploader forgets its files when it
   leaves the screen, so switching a source away and back lost them. The
   uploader's x clears the kept copy; "Remove" clears a restored one.
 - Desktop only, opt-in ("Remember these reference files on this computer"):
-  those four kinds are saved in a per-user folder (`reference_store_dir`,
+  those kinds are saved in a per-user folder (`reference_store_dir`,
   `save_reference_files`; only `REFERENCE_KINDS`, bare file names) and a new
   session opens their source on "upload". Unticking deletes the folder. Never
   patient files, and never on the web app (a hosted server is shared).
@@ -143,6 +145,22 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   are listed — a missing recipient allele means a self eplet could be
   proposed. Donor alleles carrying a consistent eplet are shown.
 - It is an interpretation aid for review, not a call; the UI says so.
+
+## MFI cutoffs (`MfiCutoffs`, `parse_cutoff_table`, `specificity_locus`)
+- Every MFI comparison goes through ONE `MfiCutoffs` (default, per-locus table,
+  borderline fraction). Functions still accept a plain number (`as_cutoffs`);
+  never compare `mfi >= cutoff` directly in new code.
+- The per-locus table is the LAB's SOP, uploaded in ⚙ Reference (reference
+  data, like WMDA). Lookup: locus key (A, B, C, DRB1, DRB3/4/5, DQB1, DQA1,
+  DPB1, DPA1) -> "Class I"/"Class II" -> default. DR51/52/53 = DRB5/3/4. A
+  DQ/DP heterodimer bead follows its BETA chain. Unreadable rows are listed.
+  The built-in example table is illustrative and labelled so.
+- Borderline zone (sidebar, default ±20 %): MARKS only, never changes a call
+  (a MAJOR change would). Above the cutoff inside the zone = "borderline
+  positive"; under it = "borderline negative", and a donor-specific one is
+  listed (`near_cutoff`, from a crossmatch at the zone's lower edge) so a
+  near-miss DSA never passes silently. "Positives only" import keeps the zone.
+- Reports name the cutoffs, the table and the zone in their settings.
 
 ## Report export (`build_report`, `report_to_xml`, `report_to_pdf`)
 - One `VxmReport` (settings, typings + serology, antibodies, DSA, typing
