@@ -25,6 +25,10 @@ version that produced it.
 - Broad/split-aware virtual crossmatch; DQ/DP chain mode (separate or
   heterodimer); allele-level DQA1/DPA1/DPB1.
 - Verdict POSITIVE / INDETERMINATE / NEGATIVE — never NEGATIVE over a gap.
+- MFI cutoff per locus from the lab's own table (A, B, C, DR, DR51/52/53, DQ,
+  DQA1, DP, DPA1, Class I/II, Default), else one cutoff. A borderline zone
+  (default ±20 %) marks beads near their cutoff for review without changing
+  any call, and lists a donor-specific antibody just under the cutoff.
 - Typing → serology → antibody trace with open comparison paths.
 - Solid-organ antigen mismatch and HSCT bidirectional match grade.
 - Eplet mismatch and antibody-eplet analysis with the lab's eplet table.
@@ -43,7 +47,7 @@ version that produced it.
   the reason and published basis. With a donor typing, each DSA is reviewed
   at allele level. PDF for one or all samples; sample IDs from the file are
   never shown or exported.
-- 21 published references (PMID and DOI checked) listed in the app and in
+- 22 published references (PMID and DOI checked) listed in the app and in
   the screening report.
 - The stage tabs (Data, Review, Results, Reports, Screening, Reference) are
   a larger pill menu that stays pinned at the top while the page scrolls.

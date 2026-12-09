@@ -29,7 +29,9 @@ of the reasoning, and exports a signed-off-ready PDF and XML report.
 - **Antibodies.** LIS final reports (Class I and II side by side), vendor
   exports (CSV/Excel/PDF) and Luminex xPONENT raw data with the lab's own
   bead-lot file. Unreadable rows are listed, never dropped.
-- **Virtual crossmatch.** MFI cutoff → unacceptable antigens; broad/split aware
+- **Virtual crossmatch.** MFI cutoff (one number, or the lab's table per
+  locus) → unacceptable antigens, with a borderline zone that marks beads near
+  the cutoff and lists a DSA just under it; broad/split aware
   (an anti-broad antibody covers its splits, a split-specific one does not
   cover its sibling); DQ/DP as separate chains or as heterodimers (lab
   choice); allele-level DQA1/DPA1/DPB1. A gap is INDETERMINATE, never a green
