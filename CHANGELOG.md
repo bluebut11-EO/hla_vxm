@@ -40,17 +40,30 @@ version that produced it.
   match grade, GvH / HvG) or solid organ (antigen mismatches), with
   haplotype sharing and an optional eplet comparison — both directions for
   HSCT, also shown in ③ Results → Eplets.
-- Antibody screening (⑤): a screening export with many sera lists each
-  sample's positive beads with MFI and reviews every positive bead against
-  the panel's eplet pattern — likely / possible false positive (self allele,
-  self eplets, no consistent eplet, single-bead eplet) or supported — with
-  the reason and published basis. With a donor typing, each DSA is reviewed
-  at allele level. PDF for one or all samples; sample IDs from the file are
-  never shown or exported.
-- 22 published references (PMID and DOI checked) listed in the app and in
+- Antibody screening, a workspace of its own beside the virtual crossmatch:
+  a Luminex xPONENT raw run (with the kit's lot file) or a vendor / LIS
+  export of one or many sera. Run controls (lot file, negative and positive
+  control sera; per serum the NC and PC beads and bead counts) with
+  acceptance limits; values as NBG, BC, raw or MFI and each bead's ratio to
+  the NC serum. Every positive bead is reviewed against the panel's eplet
+  pattern (likely / possible false positive or supported, with the reason
+  and published basis) and the reviewer marks it positive, unresolved or
+  excluded: the result is the FINAL positive list, which can be sent to the
+  crossmatch. A screening record (CSV, no identifiers) of each serum is
+  compared with earlier ones: new, rising, falling, gone, with warnings for a
+  different kit, lot, value or instrument and for a possible prozone. PDF
+  report for one or all sera; sample IDs from the file are never shown.
+- Transplant program (HSCT / bone marrow, kidney, liver, heart, lung,
+  pancreas, intestine, other) chosen once for both workspaces: it sets the
+  comparison convention, keeps its OWN MFI cutoff and borderline zone, reads
+  the program's rows of a cutoff table with a Program column, and shows what
+  to check for that program with its published basis; both reports name it.
+- 34 published references (PMID and DOI checked) listed in the app and in
   the screening report.
-- The stage tabs (Data, Review, Results, Reports, Screening, Reference) are
-  a larger pill menu that stays pinned at the top while the page scrolls.
+- Workspaces (Virtual crossmatch, Antibody screening, Reference data) at
+  the top, settings in pop-overs reachable on a phone (🏥 program, 🎚
+  cutoff, 🧬 case), stage tabs as a pill menu pinned while the page
+  scrolls; layouts checked at phone width (390 px).
 - Web app (Streamlit) and desktop app for Windows, macOS and Linux (local
   only, 127.0.0.1).
 

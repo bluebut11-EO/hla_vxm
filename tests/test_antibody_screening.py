@@ -146,8 +146,9 @@ def test_pdf_lists_reviews_and_references_but_no_sample_ids(screen):
     pdf = v.screening_report_to_pdf(report)
     with pdfplumber.open(io.BytesIO(pdf)) as doc:
         text = "\n".join(p.extract_text() or "" for p in doc.pages)
-    for expected in ("HLA Antibody Screening Review", "Sample 1", "Sample 2",
-                     "Likely false positive", "References", "Tait BD",
+    for expected in ("HLA Antibody Screening Report", "Sample 1", "Sample 2",
+                     "Likely FP", "Final positive list", "Interpretation",
+                     "References", "Tait BD",
                      "doi:10.1111/tan.15025", "Synthetic comment"):
         assert expected in text, expected
     assert "SYN-" not in text

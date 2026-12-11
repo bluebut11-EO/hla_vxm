@@ -63,13 +63,14 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     sniff_rows,
     parse_xponent_csv,
     parse_bead_map,
-    normalize_well,
-    beads_to_antibodies,
-    run_qc,
     compare_typing,
     assess_haplotypes,
     interpret,
     RELATIONSHIP_EXPECTATION,
+    PROGRAMS,
+    PROGRAM_GUIDES,
+    program_transplant,
+    cutoff_table_programs,
     SOT_LOCI,
     SOT_LOCI_EXTENDED,
     HSCT_LOCI_8,
@@ -78,7 +79,6 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     DEFAULT_MFI_CUTOFF,
     DEFAULT_BORDERLINE,
     BORDERLINE_POSITIVE,
-    BORDERLINE_NEGATIVE,
     MfiCutoffs,
     parse_cutoff_table,
     borderline_antibodies,
@@ -116,7 +116,6 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     wmda_files_from_uploads,
     WMDA_FILES,
     serology_source,
-    ImportedAntibody,
     AntibodyImport,
     crossmatch_verdict,
     VERDICT_TEXT,
@@ -131,9 +130,39 @@ from hla_vxm import (  # noqa: E402 — must follow the reload above
     load_reference_files,
     forget_reference_files,
     has_reference_files,
+    KIT_VENDORS,
+    VALUE_LABELS,
+    ControlLimits,
+    ControlCheck,
+    CONTROL_PASS,
+    CONTROL_REVIEW,
+    CONTROL_NOT_CHECKED,
+    DECISIONS,
+    DECISION_POSITIVE,
+    DECISION_UNRESOLVED,
+    DECISION_EXCLUDED,
+    DEFAULT_NC_BEAD_MAX,
+    DEFAULT_PC_BEAD_MIN,
+    DEFAULT_CHANGE_PCT,
+    MIN_BEAD_COUNT,
+    guess_control_wells,
+    screening_run,
+    screening_comments,
+    final_antigens,
+    screening_record_csv,
+    parse_screening_record,
+    compare_history,
+    TREND_NEW,
+    TREND_GONE,
+    TREND_UP,
+    TREND_DOWN,
+    TREND_STABLE,
+    TREND_NEGATIVE,
+    TREND_NOT_BEFORE,
+    TREND_NOT_NOW,
 )
 
-st.set_page_config(page_title="HLA Virtual Crossmatch", page_icon="🧬",
+st.set_page_config(page_title="Open HLA vXM", page_icon="🧬",
                    layout="wide")
 
 # --- type scale -----------------------------------------------------------
@@ -234,10 +263,11 @@ st.markdown("""
      container: the nested tabs inside a stage scroll as usual. The elements
      between the app and the bar are transparent, so they inherit the theme's
      background (light or dark) and the pinned bar is opaque in both. */
-  .stApp *:has(.st-key-stage_tabs),
-  .st-key-stage_tabs, .st-key-stage_tabs > [data-testid="stTabs"],
-  .st-key-stage_tabs > [data-testid="stTabs"] > div { background-color: inherit; }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] {
+  .stApp *:has(.st-key-stage_tabs), .stApp *:has(.st-key-screen_tabs),
+  .st-key-stage_tabs, .st-key-screen_tabs,
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"],
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div { background-color: inherit; }
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] {
     position: sticky; top: 3.75rem; z-index: 99;
     /* opaque theme background, with a faint tint laid over it */
     background-color: inherit;
@@ -246,34 +276,63 @@ st.markdown("""
     border: 1px solid rgba(128,128,128,.22); border-radius: 16px;
     box-shadow: 0 6px 18px rgba(0,0,0,.07);
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] {
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] {
     flex: 1 1 auto; justify-content: center;
     padding: .55rem .8rem; border-radius: 11px; cursor: pointer;
     color: inherit; opacity: .72;
     transition: background-color .15s ease, opacity .15s ease, box-shadow .2s ease;
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p {
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p {
     font-size: 1.15rem !important; font-weight: 650; letter-spacing: -.005em;
     white-space: nowrap; margin: 0;
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:hover {
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:hover {
     opacity: 1; background-color: rgba(128,128,128,.14);
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"][aria-selected="true"] {
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"][aria-selected="true"] {
     opacity: 1; color: #fff;
     background: linear-gradient(135deg, #d0465a 0%, #a6233a 100%);
     box-shadow: 0 4px 14px rgba(178,40,62,.35), inset 0 1px 0 rgba(255,255,255,.22);
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:focus-visible {
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:focus-visible {
     outline: 2px solid #d0465a; outline-offset: 2px;
   }
-  .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] > .react-aria-SelectionIndicator { display: none; }
+  :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] > .react-aria-SelectionIndicator { display: none; }
+  .tag.info { background:#1f6feb1f; color:#1f6feb; }
+  .warnbox { border-left: 4px solid #d9822b; background:#d9822b14; padding:.5rem .75rem;
+             border-radius: 6px; margin:.3rem 0 .5rem; font-size:.95rem; }
+  .warnbox .basis { font-size:.82rem; opacity:.8; margin-top:.2rem; }
+  .warnbox .basis a { color: inherit; }
+  ul.guide { margin:.2rem 0 .4rem 1.1rem; padding:0; }
+  ul.guide li { margin:.15rem 0; line-height:1.4; }
+  /* workspace switch: three large segments, the active one in the brand red */
+  .st-key-workspace_bar [data-testid="stButtonGroup"] button {
+    min-height: 3rem; font-size: 1.08rem; font-weight: 650;
+  }
+  .st-key-workspace_bar [data-testid="stButtonGroup"] button[aria-checked="true"] {
+    color: #fff !important; border-color: #a6233a !important;
+    background: linear-gradient(135deg, #d0465a 0%, #a6233a 100%) !important;
+  }
+  .st-key-workspace_bar [data-testid="stButtonGroup"] button[aria-checked="true"] p { color: #fff; }
+  .st-key-workspace_bar [data-testid="stButtonGroup"] button p { font-size: 1.05rem; }
+  .st-key-final_list { border-color: #a6233a88 !important; }
   /* phones: a smaller bar that scrolls sideways instead of cutting tabs off */
   @media (max-width: 640px) {
-    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] { gap: .3rem; padding: .35rem; border-radius: 13px;
+    :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] { gap: .3rem; padding: .35rem; border-radius: 13px;
                       overflow-x: auto; scrollbar-width: none; }
-    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] { flex: 0 0 auto; padding: .45rem .75rem; }
-    .st-key-stage_tabs > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p { font-size: 1.02rem !important; }
+    :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] { flex: 0 0 auto; padding: .45rem .75rem; }
+    :is(.st-key-stage_tabs, .st-key-screen_tabs) > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p { font-size: 1.02rem !important; }
+    .block-container { padding: 1rem .75rem 3rem; }
+    [data-testid="stHeading"] h1, .stMarkdown h1 { font-size: 1.7rem !important; }
+    [data-testid="stHeading"] h3, .stMarkdown h3 { font-size: 1.15rem !important; }
+    .verdict { font-size: 1.7rem; padding: .8rem 1rem; }
+    .flow .arrow { display: none; }
+    .stage { flex: 1 1 45%; padding: .35rem .55rem; }
+    .stage .v { font-size: .9rem; }
+    .st-key-workspace_bar [data-testid="stButtonGroup"] button { min-height: 2.6rem; padding: .3rem .4rem; }
+    .st-key-workspace_bar [data-testid="stButtonGroup"] button p { font-size: .88rem; }
+    table.rev { font-size: .86rem; }
+    table.rev td, table.rev th { padding: .3rem .3rem; }
   }
 </style>
 """, unsafe_allow_html=True)
@@ -281,11 +340,12 @@ st.markdown("""
 
 # --- header ---------------------------------------------------------------
 AUTHOR_NAME = "EunSang"
-st.title("HLA Virtual Crossmatch")
+st.title("Open HLA vXM")
 st.markdown(
-    f'<p class="hint">{AUTHOR_NAME} · HLA informatics portfolio — molecular '
-    'typing → serologic equivalents → predicted crossmatch, with eplet '
-    'mismatch. Synthetic data only; no PHI.</p>',
+    f'<p class="hint">{AUTHOR_NAME} · HLA informatics — <b>virtual crossmatch</b> '
+    '(typing → serology → DSA, match grade, eplets) and <b>antibody screening</b> '
+    '(single antigen bead runs: controls, false-positive review, the final '
+    'positive list, history). Synthetic data only; no PHI.</p>',
     unsafe_allow_html=True)
 
 # --- reference data: IPD-IMGT/HLA download -------------------------------
@@ -300,65 +360,151 @@ def install_imgt_release() -> str:
     return use_imgt_serology(update=True)
 
 
-# --- sidebar: the choices that shape the analysis --------------------------
+# --- workspace switch: two kinds of work share one set of reference data ---------
+#   🧬 Virtual crossmatch — one donor against one recipient: typing, DSA,
+#      match grade, eplets.
+#   🧪 Antibody screening — one or many sera from a single antigen bead run:
+#      controls, false-positive review, the final positive list, history.
+#   ⚙ Reference data — the lab's files both of them read.
+# All three are built on every run and the inactive two are hidden with CSS:
+# a widget that is not built loses its value, and switching must lose nothing.
+WORKSPACES = {"vxm": "🧬  Virtual crossmatch", "screen": "🧪  Antibody screening",
+              "ref": "⚙  Reference data"}
+st.session_state.setdefault("workspace", "vxm")
+
+
+def _keep_workspace() -> None:
+    """A segmented control can be clicked off; keep the last workspace then."""
+    if st.session_state.get("workspace") not in WORKSPACES:
+        st.session_state["workspace"] = st.session_state.get("_last_workspace", "vxm")
+    st.session_state["_last_workspace"] = st.session_state["workspace"]
+
+
+def go_to(workspace: str) -> None:
+    st.session_state["workspace"] = st.session_state["_last_workspace"] = workspace
+
+
+with st.container(key="workspace_bar"):
+    st.segmented_control("Workspace", list(WORKSPACES), format_func=WORKSPACES.get,
+                         key="workspace", on_change=_keep_workspace,
+                         label_visibility="collapsed", width="stretch")
+workspace = st.session_state.get("workspace") or "vxm"
+st.markdown("<style>" + "".join(
+    f".st-key-ws_{name}{{display:none !important}}" for name in WORKSPACES
+    if name != workspace)
+    + ("" if workspace == "vxm" else ".st-key-case_box{display:none !important}")
+    + "</style>", unsafe_allow_html=True)
+
+# --- settings: in pop-overs at the top, so they are reachable on a phone -----------
+#   🏥 Program   — both workspaces: HSCT or the organ. It sets the comparison
+#                  convention and selects that program's cutoffs and guidance.
+#   🎚 Cutoff    — both workspaces, kept PER PROGRAM (SOPs differ).
+#   🧬 Case      — vXM only: relationship, match grade, DQ/DP mode, import.
+_state = st.session_state
+_state.setdefault("program", "kidney")
+_program_now = _state["program"] if _state["program"] in PROGRAMS else "kidney"
+_case_kind = _state.get("grade_hsct", "10/10") if _program_now == "hsct" \
+    else _state.get("grade_sot", "A, B, DR")
+program_col, analysis_col, case_col = st.columns([1.15, 1.25, 1.0],
+                                                 vertical_alignment="center")
+with program_col:
+    with st.popover(f"🏥  {PROGRAMS[_program_now].split(' (')[0]}", width="stretch",
+                    help="Transplant program, for both workspaces"):
+        program = st.radio(
+            "Transplant program", list(PROGRAMS), key="program",
+            format_func=PROGRAMS.get,
+            help="HSCT compares alleles in both directions (graft-versus-host and "
+                 "host-versus-graft) because the graft carries a donor immune "
+                 "system; a solid organ counts antigen mismatches in the "
+                 "host-versus-graft direction only. Each program keeps its own MFI "
+                 "cutoff and borderline zone, and the guidance and report follow it.")
+        st.caption("The cutoff (🎚), the cutoff table's Program rows, the "
+                   "checklist and both reports follow this choice.")
+transplant = program_transplant(program)
+
+# Each program keeps its own cutoff and zone. A slider that is not on screen
+# loses its value, so the values live in a plain dict and seed the slider.
+_cutoffs_by_program = _state.setdefault("_program_cutoffs", {})
+_mine = _cutoffs_by_program.setdefault(
+    program, {"cutoff": DEFAULT_MFI_CUTOFF, "zone": round(DEFAULT_BORDERLINE * 100)})
+for _name, _value in (("cutoff", _mine["cutoff"]), ("zone", _mine["zone"])):
+    if f"{_name}_{program}" not in _state:
+        _state[f"{_name}_{program}"] = _value
+_table_now = _state.get("cutoff_source", "none") != "none"
+_short = PROGRAMS[program].split(" (")[0]
+with analysis_col:
+    with st.popover(f"🎚  MFI {_state[f'cutoff_{program}']}"
+                    + (" + table" if _table_now else "")
+                    + (f" · ±{_state[f'zone_{program}']}%" if _state[f'zone_{program}'] else ""),
+                    width="stretch", help=f"Cutoff for {_short}, used by both workspaces"):
+        st.markdown(f"**{html.escape(PROGRAMS[program])}**")
+        default_cutoff = st.slider(
+            "MFI cutoff", key=f"cutoff_{program}",
+            min_value=500, max_value=15000, step=500,
+            help="A bead at or above this value is positive; in the crossmatch the "
+                 "positives are the recipient's unacceptable antigens. A per-locus "
+                 "table in ⚙ Reference data overrides it for the loci it lists. "
+                 "Each program keeps its own value.")
+        borderline_pct = st.slider(
+            "Borderline zone (± % of the cutoff)", min_value=0, max_value=50,
+            step=5, key=f"zone_{program}",
+            help="Beads this close to their cutoff are marked BORDERLINE for review. "
+                 "It never changes a call: above the cutoff is still positive. A "
+                 "donor-specific antibody just under the cutoff is listed instead "
+                 "of passing silently. 0 turns the zone off.")
+        _mine.update(cutoff=default_cutoff, zone=borderline_pct)
+        others = [f"{PROGRAMS[k].split(' (')[0]} {v['cutoff']}"
+                  + (f" ±{v['zone']}%" if v["zone"] else "")
+                  for k, v in _cutoffs_by_program.items() if k != program]
+        if others:
+            st.caption("Other programs: " + " · ".join(others))
+        if st.button("Use these values for every program", key="cutoff_all",
+                     width="stretch"):
+            for _key in PROGRAMS:
+                _cutoffs_by_program[_key] = dict(_mine)
+                if _key != program:          # re-seeded from the dict when shown
+                    _state.pop(f"cutoff_{_key}", None)
+                    _state.pop(f"zone_{_key}", None)
+            st.toast("Copied to every program.")
+        st.caption("A per-locus table (your SOP), optionally with a Program column, "
+                   "is set in ⚙ Reference data.")
+
+with case_col.container(key="case_box"):
+    with st.popover(f"🧬  {_case_kind}", width="stretch",
+                    help="Case settings for the virtual crossmatch"):
+        relationship = st.selectbox(
+            "Donor relationship", list(RELATIONSHIP_EXPECTATION), key="relationship",
+            format_func=str.capitalize,
+            help="A stated relationship is checked against the haplotype sharing "
+                 "the typings actually show.")
+        if transplant == "hsct":
+            grade = st.radio("Match grade", ["8/8", "10/10", "12/12"], index=1,
+                             horizontal=True, key="grade_hsct")
+            match_loci = {"8/8": HSCT_LOCI_8, "10/10": HSCT_LOCI_10,
+                          "12/12": HSCT_LOCI_12}[grade]
+            match_level = "allele"
+        else:
+            grade = st.radio("Loci compared", ["A, B, DR", "A, B, C, DR, DQ"],
+                             index=0, horizontal=True, key="grade_sot")
+            match_loci = SOT_LOCI if grade == "A, B, DR" else SOT_LOCI_EXTENDED
+            match_level = "antigen"
+        chain_mode = st.radio(
+            "DQ / DP antibodies", ["separate", "complex"], key="chain_mode",
+            format_func={"separate": "Each chain separately",
+                         "complex": "Heterodimer (both chains)"}.get,
+            help="Labs differ. SEPARATE: DQA1, DQB1, DPA1 and DPB1 are each "
+                 "compared on their own; a DQA1*05:01/DQB1*02:01 bead counts for "
+                 "both chains. HETERODIMER: when the antibody's molecular name gives "
+                 "both chains, it is one antigen and the donor must carry both "
+                 "(cis or trans). Without a molecular name only the vendor's "
+                 "serology is known, so both options read it the same way.")
+        import_positives_only = st.checkbox(
+            "Import positives only", value=True, key="positives_only",
+            help="Uncheck to import every bead and filter them on screen. "
+                 "Anything filtered out is still listed, never dropped silently.")
+
 with st.sidebar:
-    st.markdown("### 1 · Case")
-    transplant = st.radio(
-        "Transplant type", ["solid_organ", "hsct"],
-        format_func=lambda k: {"solid_organ": "Solid organ",
-                               "hsct": "Haematopoietic cell (BMT)"}[k],
-        help="Solid organ scores antigen mismatch in the host-versus-graft "
-             "direction only. HSCT scores allele-level match in both "
-             "directions, because the graft carries a donor immune system.")
-
-    relationship = st.selectbox(
-        "Donor relationship", list(RELATIONSHIP_EXPECTATION),
-        format_func=str.capitalize,
-        help="A stated relationship is checked against the haplotype sharing "
-             "the typings actually show.")
-
-    if transplant == "hsct":
-        grade = st.radio("Match grade", ["8/8", "10/10", "12/12"], index=1,
-                         horizontal=True)
-        match_loci = {"8/8": HSCT_LOCI_8, "10/10": HSCT_LOCI_10,
-                      "12/12": HSCT_LOCI_12}[grade]
-        match_level = "allele"
-    else:
-        grade = st.radio("Loci compared", ["A, B, DR", "A, B, C, DR, DQ"],
-                         index=0, horizontal=True)
-        match_loci = SOT_LOCI if grade == "A, B, DR" else SOT_LOCI_EXTENDED
-        match_level = "antigen"
-
-    st.markdown("### 2 · Analysis")
-    default_cutoff = st.slider(
-        "MFI cutoff for unacceptable antigens",
-        min_value=500, max_value=15000, value=DEFAULT_MFI_CUTOFF, step=500,
-        help="Antibody specificities at or above this MFI define the "
-             "recipient's unacceptable antigens. A per-locus table in "
-             "⚙ Reference overrides it for the loci it lists.")
-    borderline_pct = st.slider(
-        "Borderline zone (± % of the cutoff)", min_value=0, max_value=50,
-        value=round(DEFAULT_BORDERLINE * 100), step=5,
-        help="Beads this close to their cutoff are marked BORDERLINE for review. "
-             "It never changes a call: above the cutoff is still positive. A "
-             "donor-specific antibody just under the cutoff is listed instead "
-             "of passing silently. 0 turns the zone off.")
-    chain_mode = st.radio(
-        "DQ / DP antibodies", ["separate", "complex"],
-        format_func={"separate": "Each chain separately",
-                     "complex": "Heterodimer (both chains)"}.get,
-        help="Labs differ. SEPARATE: DQA1, DQB1, DPA1 and DPB1 are each "
-             "compared on their own; a DQA1*05:01/DQB1*02:01 bead counts for "
-             "both chains. HETERODIMER: when the antibody's molecular name gives "
-             "both chains, it is one antigen and the donor must carry both "
-             "(cis or trans). Without a molecular name only the vendor's "
-             "serology is known, so both options read it the same way.")
-    import_positives_only = st.checkbox(
-        "Import positives only", value=True,
-        help="Uncheck to import every bead and filter them on screen. "
-             "Anything filtered out is still listed, never dropped silently.")
-
-    st.markdown("### Reference data")
+    st.markdown("### Reference data in use")
     reference_status = st.container()      # filled once the files are loaded
     st.divider()
     if os.environ.get("HLA_VXM_DESKTOP"):
@@ -819,18 +965,31 @@ def kept_reference(kind: str, uploaded) -> list[StoredFile]:
 
 
 # ===========================================================================
-# Layout: a status strip, then one tab per stage of the work.
-#   ① Data  →  ② Review  →  ③ Results  →  ④ Interpretation & export
-#   ⚙ Reference (IMGT release, eplet table, bead lot) is filled FIRST in
-#   code, although it is shown last, because every other stage reads it.
+# Layout: three workspaces, each built on every run (see WORKSPACES above).
+#   🧬 vXM:        status strip, then ① Data → ② Review → ③ Results → ④ Reports
+#   🧪 screening:  status strip, sample picker, then
+#                  ① Run & controls → ② Bead review → ③ History → ④ Report
+#   ⚙ Reference data is filled FIRST in code, although it is its own
+#   workspace, because every other stage reads it.
 # ===========================================================================
-status_strip = st.container()
-# The keyed container lets the CSS above pin THIS tab bar (not the nested
-# ones) to the top of the window while the page scrolls.
-with st.container(key="stage_tabs"):
-    tab_data, tab_review, tab_results, tab_report, tab_screen, tab_ref = st.tabs(
-        ["①  Data", "②  Review", "③  Results", "④  Reports",
-         "⑤  Antibody screening", "⚙  Reference"])
+ws_vxm = st.container(key="ws_vxm")
+ws_screen = st.container(key="ws_screen")
+ws_ref = st.container(key="ws_ref")
+with ws_vxm:
+    status_strip = st.container()
+    vxm_guide = st.container()               # 🏥 what to check for this program
+    # The keyed container lets the CSS above pin THIS tab bar (not the nested
+    # ones) to the top of the window while the page scrolls.
+    with st.container(key="stage_tabs"):
+        tab_data, tab_review, tab_results, tab_report = st.tabs(
+            ["①  Data", "②  Review", "③  Results", "④  Reports"])
+with ws_screen:
+    screen_status = st.container()
+    screen_guide = st.container()
+    screen_picker = st.container()
+    with st.container(key="screen_tabs"):
+        sc_run, sc_review, sc_history, sc_report = st.tabs(
+            ["①  Run & controls", "②  Bead review", "③  History", "④  Report"])
 
 
 # --- ⚙ reference data ---------------------------------------------------------
@@ -937,24 +1096,31 @@ def eplet_reference() -> tuple[dict, str]:
 
 # A SYNTHETIC example of a lab's per-locus cutoff table: the values only show
 # the format. Real cutoffs come from the laboratory's SOP and validation.
-CUTOFF_EXAMPLE = ("Locus,MFI cutoff\n"
-                  "A,2000\nB,2000\nC,3000\n"
-                  "DR,3000\nDR51/52/53,4000\n"
-                  "DQ,5000\nDQA1,5000\n"
-                  "DP,4000\nDPA1,4000\n")
+# Illustrative values that only show the format (a Program column is optional;
+# blank or "All" = every program, "Solid organ" = every program but HSCT).
+CUTOFF_EXAMPLE = ("Program,Locus,MFI cutoff\n"
+                  "All,A,2000\nAll,B,2000\nAll,C,3000\n"
+                  "All,DR,3000\nAll,DR51/52/53,4000\n"
+                  "All,DQ,5000\nAll,DQA1,5000\n"
+                  "All,DP,4000\nAll,DPA1,4000\n"
+                  "HSCT,Default,2000\nHSCT,DP,2000\n"
+                  "Solid organ,Default,3000\n")
 
 
 def cutoff_reference() -> tuple[dict[str, int], str]:
-    """The lab's MFI cutoff per locus, if it has one, and how to describe it."""
+    """The lab's MFI cutoff per locus for this program, and how to describe it."""
     st.markdown("#### MFI cutoff per locus (optional)")
     hint("Your SOP's cutoff for each locus: two columns, locus and MFI "
          "(<span class='mono'>A | 2000</span>, <span class='mono'>DQ | 5000</span>). "
          "Accepted: A, B, C (Cw), DR, DR51/52/53, DQ, DQA1, DP, DPA1, Class I, "
-         "Class II, Default. A locus not in the table uses the sidebar cutoff.")
+         "Class II, Default. A locus not in the table uses the cutoff set at the top (🎚). "
+         "An optional <b>Program</b> column gives each program its own rows "
+         "(HSCT, Kidney, Liver, Heart, Lung, Pancreas, Intestine; <i>Solid organ</i> = "
+         "all but HSCT; blank or <i>All</i> = every program). The more specific row wins.")
     source = st.radio(
         "Cutoff", ["none", "upload", "example"], horizontal=True,
         index=remembered("cutoff"),
-        format_func={"none": "One cutoff (sidebar)", "upload": "Upload a table",
+        format_func={"none": "One cutoff (🎚 at the top)", "upload": "Upload a table",
                      "example": "Example table (illustrative)"}.get,
         key="cutoff_source")
     if source != "upload":
@@ -972,19 +1138,31 @@ def cutoff_reference() -> tuple[dict[str, int], str]:
         signature = (cutoff_file.name, cutoff_file.size)
         if st.session_state.get("_cutoff_sig") != signature:
             try:
-                st.session_state["cutoff_table"] = parse_cutoff_table(read_rows(cutoff_file))
+                st.session_state["cutoff_rows"] = (read_rows(cutoff_file), "")
             except ValueError as exc:
-                st.session_state["cutoff_table"] = ({}, [str(exc)])
+                st.session_state["cutoff_rows"] = ([], str(exc))
             st.session_state["_cutoff_sig"] = signature
-        table, problems = st.session_state["cutoff_table"]
+        rows, error = st.session_state["cutoff_rows"]
         label = f"uploaded: {cutoff_file.name}"
     else:
-        table, problems = parse_cutoff_table(sniff_rows(CUTOFF_EXAMPLE))
+        rows, error = sniff_rows(CUTOFF_EXAMPLE), ""
         label = "example table (illustrative, not an SOP)"
         st.warning("Example values that only show the format. Use your "
                    "laboratory's validated cutoffs for a patient.")
+    # Parsed for the program chosen at the top: a cheap step, so a change of
+    # program never shows another program's cutoffs.
+    table, problems = parse_cutoff_table(rows, program)
+    if error:
+        problems = [error] + problems
+    named = cutoff_table_programs(rows)
+    if named:
+        label += f" ({PROGRAMS[program].split(' (')[0]} rows)"
+        st.caption("Programs in this table: " + ", ".join(
+            "Solid organ" if k == "solid" else PROGRAMS[k].split(" (")[0] for k in named)
+            + f". Showing the cutoffs for **{PROGRAMS[program]}**.")
     if not table:
-        st.error("No locus cutoffs found in that file.")
+        st.error("No locus cutoffs found in that file"
+                 + (f" for {PROGRAMS[program]}." if named else "."))
     else:
         st.dataframe([{"Locus": k, "MFI cutoff": v} for k, v in table.items()],
                      hide_index=True, width=320)
@@ -994,16 +1172,25 @@ def cutoff_reference() -> tuple[dict[str, int], str]:
 
 
 def bead_lot_reference():
-    """The Luminex kit's lot file (bead region → specificity) and its file
-    name, or (None, "none")."""
-    st.markdown("#### Luminex bead lot file — region → specificity")
-    hint("Ships with each single-antigen kit lot and belongs to the laboratory "
-         "that bought it; it is never bundled here. Needed to read an xPONENT "
-         "raw export in ① Data → Luminex raw.")
+    """The kit, its lot, and the lot file (bead region → specificity).
+
+    Returns (bead map or None, lot-file label, kit settings dict)."""
+    st.markdown("#### Single antigen bead kit and lot")
+    hint("The kit in use and its lot. The lot file ships with each kit lot and "
+         "belongs to the laboratory that bought it; it is never bundled here. It "
+         "names the bead regions of an xPONENT raw run (🧪 Antibody screening). "
+         "Kit, lot and instrument are written on every screening report and record, "
+         "because MFI is not comparable across them.")
+    vendor_col, lot_col, inst_col = st.columns([1.4, 1, 1])
+    vendor = vendor_col.selectbox("Kit", KIT_VENDORS, key="kit_vendor")
+    lot = lot_col.text_input("Lot number", key="kit_lot", placeholder="as on the kit")
+    instrument = inst_col.text_input("Instrument", key="kit_instrument",
+                                     placeholder="e.g. LABScan 200, FLEXMAP 3D")
+    kit = {"Kit": vendor, "Lot": lot.strip(), "Instrument": instrument.strip()}
     kept = kept_reference("lot", st.file_uploader("Bead lot file", type=UPLOAD_TYPES,
                                                   key="lot_file"))
     if not kept:
-        return None, "none"
+        return None, "none", kit
     lot_file = kept[0]
     signature = (lot_file.name, lot_file.size)
     if st.session_state.get("_lot_sig") != signature:
@@ -1015,12 +1202,14 @@ def bead_lot_reference():
     status, value = st.session_state["bead_map"]
     if status == "error":
         st.error(value)
-        return None, "none"
+        return None, "none", kit
     if not value.specificities:
         st.error("No bead regions and specificities found in the lot file.")
-        return None, "none"
-    st.success(f"**{len(value.specificities)}** bead regions mapped")
-    return value, f"{lot_file.name} ({len(value.specificities)} regions)"
+        return None, "none", kit
+    st.success(f"**{len(value.specificities)}** bead regions mapped · NC bead "
+               f"{', '.join(map(str, sorted(value.negative_control))) or 'not named'} · "
+               f"PC bead {', '.join(map(str, sorted(value.positive_control))) or 'not named'}")
+    return value, f"{lot_file.name} ({len(value.specificities)} regions)", kit
 
 
 @st.cache_resource(ttl=24 * 3600, show_spinner="Downloading the NMDP code table…")
@@ -1092,7 +1281,7 @@ def mac_reference() -> None:
         st.error("No codes found in that file.")
 
 
-with tab_ref:
+with ws_ref:
     st.markdown("### Reference data")
     hint("Files the laboratory keeps and reuses from case to case. They are "
          "reference files, not patient data. They stay in use while this page "
@@ -1100,7 +1289,9 @@ with tab_ref:
          "new window starts empty"
          + (", unless they are remembered on this computer (below)" if DESKTOP
             else " (the web app keeps nothing on its server)")
-         + ". The sidebar shows what is active.")
+         + ". The sidebar (☰ on a phone) shows what is active. Both workspaces "
+           "read these: a bead lot file and eplet table of the same kit lot serve "
+           "the screening and the crossmatch alike.")
     if DESKTOP:
         remember = st.checkbox(
             "Remember these reference files on this computer",
@@ -1125,7 +1316,7 @@ with tab_ref:
     with st.container(border=True):
         mac_reference()
     with st.container(border=True):
-        bead_map, bead_lot_label = bead_lot_reference()
+        bead_map, bead_lot_label, kit_info = bead_lot_reference()
 
 # Every stage below compares MFI through this one object.
 mfi_cutoff = MfiCutoffs.from_table(cutoff_table, default_cutoff,
@@ -1139,7 +1330,8 @@ def cutoff_text() -> str:
 
 with reference_status:
     st.markdown(
-        '<p class="ref"><b>MFI cutoff</b><br>'
+        f'<p class="ref"><b>Program</b><br>{html.escape(PROGRAMS[program])}</p>'
+        '<p class="ref"><b>MFI cutoff</b> (this program)<br>'
         + (f"{len(mfi_cutoff.by_locus)} loci from the table, others "
            f"{mfi_cutoff.default}<br>{html.escape(cutoff_label)}"
            if mfi_cutoff.per_locus else str(mfi_cutoff.default))
@@ -1150,10 +1342,12 @@ with reference_status:
         f'<p class="ref"><b>Eplet table</b><br>{html.escape(eplet_label)}</p>'
         f'<p class="ref"><b>NMDP codes</b><br>'
         f'{f"{mac_table().size:,} codes" if mac_table() else "none"}</p>'
-        f'<p class="ref"><b>Bead lot</b><br>'
-        f'{f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
+        f'<p class="ref"><b>Kit and lot</b><br>{html.escape(kit_info["Kit"])}'
+        f'{" · lot " + html.escape(kit_info["Lot"]) if kit_info["Lot"] else ""}<br>'
+        f'lot file: {f"{len(bead_map.specificities)} regions" if bead_map else "none"}</p>',
         unsafe_allow_html=True)
-    st.caption("Change these in the ⚙ Reference tab.")
+    st.button("Open ⚙ Reference data", on_click=go_to, args=("ref",),
+              key="sidebar_ref", width="stretch")
 
 
 # --- ① data ---------------------------------------------------------------------
@@ -1227,90 +1421,6 @@ def antibody_file_tab() -> None:
             f"{a.specificity},{a.mfi}" for a in converted))
 
 
-def luminex_raw_tab() -> None:
-    st.markdown("### Luminex raw export")
-    hint("An xPONENT export carries bead regions and fluorescence, no HLA. The "
-         "kit's lot file (⚙ Reference) names each region. Normalisation and "
-         "cutoff follow your laboratory SOP and the lot IFU; the defaults here are "
-         "illustrative.")
-    if bead_map is None:
-        st.info("First load the kit's **bead lot file** in the ⚙ Reference tab.")
-    raw_file = st.file_uploader("xPONENT raw CSV", type=["csv", "txt"], key="raw_file")
-    if not (raw_file and bead_map):
-        return
-    try:
-        run = parse_xponent_csv(raw_file.getvalue().decode("utf-8-sig", errors="replace"))
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    if not run.wells:
-        st.error("No wells found. Check for Location / Sample columns.")
-        return
-    st.info(f"Using block **{run.data_type}** (blocks in file: "
-            f"{', '.join(run.available)}) · {len(run.wells)} wells · "
-            f"{len(bead_map.specificities)} mapped beads")
-
-    labels = [f"{w.location} — {w.sample}" for w in run.wells]
-    pick_col, ctrl_col, kind_col = st.columns(3)
-    sample_at = pick_col.selectbox("Sample well", range(len(labels)),
-                                   format_func=lambda i: labels[i])
-    control_choice = ctrl_col.selectbox(
-        "Negative control serum well", ["(none)"] + labels,
-        help="Required for NBG. Without it only BC is computed.")
-    value_kind = kind_col.selectbox(
-        "Value to use", ["nbg", "bc", "raw"], format_func=lambda k:
-        {"nbg": "NBG (normalised)", "bc": "BC (background-corrected)",
-         "raw": "Raw MFI"}[k])
-    control = (None if control_choice == "(none)"
-               else run.wells[labels.index(control_choice)].location)
-    try:
-        beads = normalize_well(run, run.wells[sample_at].location, bead_map,
-                               negative_serum=control)
-    except ValueError as exc:
-        st.error(str(exc))
-        return
-    if not beads:
-        return
-
-    for problem in run_qc(beads, bead_map):
-        st.warning(f"QC — {problem}")
-    call = beads_to_antibodies(beads, value_kind, mfi_cutoff.lowered())
-    st.success(f"**{len(call.antibodies)}** specificities at or above the cutoff"
-               + (" or within its borderline zone" if mfi_cutoff.borderline else "")
-               + f" ({mfi_cutoff})")
-    if call.antibodies:
-        st.dataframe([{"Antigen": a.specificity, value_kind.upper(): a.mfi}
-                      for a in call.antibodies], width="stretch", hide_index=True)
-    if call.unconverted:
-        st.warning("No serologic equivalent, left out: "
-                   + md_safe(", ".join(call.unconverted)))
-    if call.excluded:
-        with st.expander(f"{len(call.excluded)} beads excluded on QC"):
-            st.write("\n".join(f"- {md_safe(e)}" for e in call.excluded))
-    with st.expander("Bead detail"):
-        st.dataframe([{
-            "Region": b.bead_id, "Specificity": b.specificity or "—",
-            "Role": b.role, "Raw": round(b.raw),
-            "BC": None if b.bc is None else round(b.bc),
-            "NBG": None if b.nbg is None else round(b.nbg),
-            "Count": b.count, "Flags": "; ".join(b.flags) or "",
-        } for b in beads], width="stretch", hide_index=True)
-    if call.antibodies and st.button("Use as recipient antibodies →",
-                                     key="apply_raw", type="primary"):
-        # The whole panel (negatives included, QC failures out) for the
-        # eplet analysis; beads are named as alleles, so eplets can be read.
-        panel = []
-        for bead in beads:
-            number = bead.value(value_kind)
-            if (bead.role == "antigen" and bead.specificity and not bead.flags
-                    and number is not None):
-                panel.append(ImportedAntibody(bead.specificity, int(round(number)),
-                                              len(panel) + 1))
-        st.session_state["panel"] = AntibodyImport(panel, method="raw")
-        apply_input("antibody_text", "\n".join(
-            f"{a.specificity},{a.mfi}" for a in call.antibodies))
-
-
 with tab_data:
     hint("Load this case's files. Each <b>Use as … →</b> button sends what was "
          "read to <b>② Review</b>, where it can be checked and edited.")
@@ -1336,17 +1446,21 @@ with tab_data:
                     st.session_state[f"id_{slug}_{key}"] = ""
             st.rerun()
 
-    sub_donor, sub_recipient, sub_ab, sub_raw = st.tabs(
-        ["🧬  Donor typing", "🧬  Recipient typing",
-         "🧪  Antibodies — report / export", "📈  Antibodies — Luminex raw"])
+    sub_donor, sub_recipient, sub_ab = st.tabs(
+        ["🧬  Donor typing", "🧬  Recipient typing", "🧪  Recipient antibodies"])
     with sub_donor:
         typing_tab("Donor", "donor_text", "donor")
     with sub_recipient:
         typing_tab("Recipient", "recipient_text", "recipient")
     with sub_ab:
         antibody_file_tab()
-    with sub_raw:
-        luminex_raw_tab()
+        with st.container(border=True):
+            st.markdown("**From a Luminex raw run?**")
+            hint("Read the xPONENT export in <b>🧪 Antibody screening</b>: it checks "
+                 "the run's controls and reviews each positive bead first. Its "
+                 "<b>final positive list</b> then comes here with one button.")
+            st.button("Open 🧪 Antibody screening", on_click=go_to, args=("screen",),
+                      key="to_screen")
 
 
 # --- ② review -------------------------------------------------------------------
@@ -1399,7 +1513,7 @@ def groups_section() -> None:
         return
     if mac_table() is None and any(is_mac(r["Typing"]) for r in rows):
         st.warning("NMDP codes found, but no code table is loaded — choose one in "
-                   "⚙ Reference.")
+                   "⚙ Reference data.")
     show_all = st.toggle("Show every typing (off: NMDP codes and ambiguous entries only)",
                          key="gp_show_all")
     shown = rows if show_all else [r for r in rows if r["Ambiguous"] or
@@ -1442,6 +1556,9 @@ def groups_section() -> None:
 
 
 with tab_review:
+    flash = st.session_state.pop("_vxm_flash", None)
+    if flash:
+        st.success(flash)
     head, b1, b2 = st.columns([6, 1.3, 1.3])
     head.markdown("### Inputs used for the analysis")
     b1.button("Load example", on_click=load_example, width="stretch")
@@ -1595,7 +1712,8 @@ with status_strip:
         + stage("① Data", data_value, data_css) + '<span class="arrow">→</span>'
         + stage("② Review", f"Cutoff {mfi_cutoff.default}"
                 + (" + locus table" if mfi_cutoff.per_locus else "") + " · "
-                + ("HSCT " + grade if transplant == "hsct" else "Solid organ"), "ok"
+                + (f"HSCT {grade}" if transplant == "hsct"
+                   else PROGRAMS[program]), "ok"
                 if analysis else "") + '<span class="arrow">→</span>'
         + stage("③ Result", result_value, css) + '<span class="arrow">→</span>'
         + stage("④ Report", report_value, "ok" if analysis else "")
@@ -1757,6 +1875,7 @@ def match_section(a: Analysis, panel_where: str = "results") -> None:
 def match_report_settings() -> list[tuple[str, str]]:
     rows = [
         ("Software", _engine.SOFTWARE),
+        ("Program", PROGRAMS[program]),
         ("Transplant type", "HSCT (allele level, both directions)" if transplant == "hsct"
          else "Solid organ (antigen level, host-versus-graft)"),
         ("Donor relationship", relationship.capitalize()),
@@ -1778,7 +1897,7 @@ def match_report_panel(a: Analysis, where: str) -> None:
     """Download a donor-vs-recipient TYPING report: no antibodies, no identifiers.
 
     Shown in ③ Results → Match grade and ④ → Match report (`where` keeps the
-    two sets of widgets apart). The report type follows 1 · Case → Transplant.
+    two sets of widgets apart). The report type follows the 🏥 case setting.
     """
     st.markdown("#### Match report (typing only)")
     if not a.recipient.alleles:
@@ -1787,7 +1906,7 @@ def match_report_panel(a: Analysis, where: str) -> None:
     kind = ("HSCT — allele match grade, GvH and HvG" if transplant == "hsct"
             else "Solid organ — antigen mismatches, host-versus-graft")
     hint(f"Donor vs recipient typing as a report of its own: <b>{kind}</b> "
-         "(follows <b>1 · Case → Transplant</b> in the sidebar), haplotype sharing "
+         "(follows the <b>🏥 case setting</b> at the top), haplotype sharing "
          "for a related donor, and optionally the eplet comparison. Antibodies and "
          "patient identifiers are not included.")
     include = st.checkbox("Include the eplet (epitope) comparison", value=True,
@@ -1850,10 +1969,10 @@ def eplet_section(a: Analysis) -> None:
             st.warning("No eplet data — affected loci are indeterminate: "
                        + md_safe(", ".join(a.eplets.unmapped_alleles)))
     if a.eplets is not None:
-        table_note = ("the laboratory's eplet table (⚙ Reference)" if eplet_table
+        table_note = ("the laboratory's eplet table (⚙ Reference data)" if eplet_table
                       and not eplet_label.startswith("illustrative")
                       else "the built-in ILLUSTRATIVE demo table — load the lab's "
-                           "table in ⚙ Reference")
+                           "table in ⚙ Reference data")
         hint("A donor eplet counts as a mismatch only if the recipient carries it on "
              f"none of their own same-class alleles. Eplets from {table_note}. "
              "The risk cut-offs are illustrative, not locally validated.")
@@ -1861,13 +1980,13 @@ def eplet_section(a: Analysis) -> None:
     st.markdown("#### Antibody epitope (eplet) analysis")
     ea = a.antibody_eplets
     if not eplet_table:
-        st.info("Choose an eplet table in ⚙ Reference to analyse which eplets "
+        st.info("Choose an eplet table in ⚙ Reference data to analyse which eplets "
                 "the positive beads share.")
         return
     if ea is None:
-        st.info("Import the antibody result file or Luminex raw data in ① Data "
-                "(the full bead panel, negatives included) and press "
-                "“Use as recipient antibodies”.")
+        st.info("Import the antibody result file in ① Data and press “Use as "
+                "recipient antibodies”, or send a serum from 🧪 Antibody screening: "
+                "the eplet analysis needs the full bead panel, negatives included.")
         return
     if eplet_label.startswith("illustrative"):
         st.warning("Demo eplet table — illustrative only.")
@@ -1949,6 +2068,7 @@ with tab_results:
 def report_settings() -> list[tuple[str, str]]:
     rows = [
         ("Software", _engine.SOFTWARE),
+        ("Program", PROGRAMS[program]),
         ("Transplant type", "HSCT" if transplant == "hsct" else "Solid organ"),
         ("Donor relationship", relationship.capitalize()),
         ("Match grade" if transplant == "hsct" else "Loci compared", grade),
@@ -2143,7 +2263,7 @@ with tab_report:
         typing_report_tab()
 
 
-# --- ⑤ antibody screening (a menu of its own, beside the crossmatch) ----------
+# --- 🧪 antibody screening workspace -------------------------------------------
 
 # SYNTHETIC example: invented sample IDs and MFIs, alleles chosen so the
 # illustrative demo eplet table covers them. Not a patient.
@@ -2194,6 +2314,14 @@ VERDICT_TAG = {FP_LIKELY: "likely", FP_POSSIBLE: "possible", FP_SUPPORTED: "supp
 DSA_TAG = {DSA_ALLELE: "likely", DSA_EPLET: "likely", DSA_POSSIBLE: "possible",
            DSA_UNRESOLVED: "possible", DSA_QUESTIONABLE: "possible",
            DSA_NOT_EPLET: "supported", DSA_NOT_ALLELE: "supported"}
+CONTROL_TAG = {CONTROL_PASS: "supported", CONTROL_REVIEW: "possible",
+               CONTROL_NOT_CHECKED: "none"}
+TREND_TAG = {TREND_NEW: "likely", TREND_UP: "possible", TREND_DOWN: "info",
+             TREND_GONE: "supported", TREND_STABLE: "none", TREND_NEGATIVE: "none",
+             TREND_NOT_BEFORE: "none", TREND_NOT_NOW: "none"}
+DECISION_TAG = {DECISION_POSITIVE: "likely", DECISION_UNRESOLVED: "possible",
+                DECISION_EXCLUDED: "supported"}
+VALUE_SHORT = {"nbg": "NBG", "bc": "BC", "raw": "Raw MFI", "mfi": "MFI"}
 
 
 def review_table(columns: list[str], rows: list[list[str]]) -> None:
@@ -2204,40 +2332,152 @@ def review_table(columns: list[str], rows: list[list[str]]) -> None:
                 "</table></div>", unsafe_allow_html=True)
 
 
+def tag(text: str, css: str) -> str:
+    return f'<span class="tag {css}">{html.escape(text)}</span>'
+
+
 def basis_links(keys: list[str]) -> str:
     return ", ".join(f'<a href="{html.escape(REFERENCES[k].url)}" target="_blank" '
                      f'rel="noopener">{html.escape(REFERENCES[k].short)}</a>'
                      for k in keys) or "—"
 
 
-def review_row(label: str, mfi, tag: str, verdict: str, reasons: list[str],
-               refs: list[str], extra: list[str] = (), borderline: bool = False) -> list[str]:
+def review_row(label: str, mfi, css: str, verdict: str, reasons: list[str],
+               refs: list[str], extra: list[str] = (), borderline: bool = False,
+               after: list[str] = ()) -> list[str]:
     esc = html.escape
     mark = '<br><span class="tag possible">borderline</span>' if borderline else ""
     return ([f'<td class="b">{esc(c)}</td>' for c in extra]
             + [f'<td class="b">{esc(label)}</td>', f'<td class="n">{esc(str(mfi))}{mark}</td>',
-               f'<td><span class="tag {tag}">{esc(verdict)}</span></td>',
-               f'<td>{esc(" ".join(reasons) or "—")}'
+               f'<td>{tag(verdict, css)}</td>']
+            + list(after)
+            + [f'<td>{esc(" ".join(reasons) or "—")}'
                f'<div class="basis">{basis_links(refs)}</div></td>'])
 
 
+def checks_table(checks: list[ControlCheck]) -> None:
+    review_table(["Control", "Value", "Limit", "Status", "Note"], [[
+        f'<td class="b">{html.escape(c.item)}</td>', f'<td class="n">{html.escape(c.value)}</td>',
+        f"<td>{html.escape(c.limit)}</td>", f"<td>{tag(c.status, CONTROL_TAG[c.status])}</td>",
+        f'<td>{html.escape(c.note or "—")}<div class="basis">'
+        f'{basis_links(c.refs) if c.refs else ""}</div></td>'] for c in checks])
+
+
+# --- the synthetic example run ------------------------------------------------------
+# An invented plate and an invented lot map, built from SCREEN_EXAMPLE: wells
+# A1 = negative control serum, B1 = positive control serum, C1-E1 = the three
+# demo sera. NOT a vendor lot file and NOT a patient.
+
+def example_run() -> tuple[str, list[list[str]]]:
+    imported = split_samples(sniff_rows(SCREEN_EXAMPLE))
+    alleles: list[str] = []
+    for sample in imported.samples:
+        for item in sample.panel.antibodies:
+            if item.molecular and item.molecular not in alleles:
+                alleles.append(item.molecular)
+    regions = list(range(1, len(alleles) + 3))
+    lot = [["Bead ID", "Specificity"], ["1", "Negative Control"], ["2", "Positive Control"]]
+    lot += [[str(i + 3), a] for i, a in enumerate(alleles)]
+    nc_serum = {a: 60 + (i * 37) % 110 for i, a in enumerate(alleles)}
+
+    def row(index: int, well: str, name: str, nc: int, pc: int, values: dict) -> list:
+        cells = [nc, pc] + [round(values.get(a, 120) + nc + nc_serum[a] - 80)
+                            for a in alleles]
+        return [f'"{index}(1,{well})"', name] + [str(c) for c in cells]
+
+    plate = [("A1", "NC", 80, 9200, {a: 0 for a in alleles}),
+             ("B1", "PC", 90, 9800, {a: 6000 + (i * 431) % 5000
+                                      for i, a in enumerate(alleles)})]
+    for sample, (well, nc) in zip(imported.samples, (("C1", 110), ("D1", 140), ("E1", 640))):
+        plate.append((well, sample.key, nc, 11000 if well != "E1" else 2400,
+                      {a.molecular: a.mfi for a in sample.panel.antibodies}))
+    head = "Location,Sample," + ",".join(map(str, regions)) + ",Total Events"
+    lines = ["Program,xPONENT (synthetic example)", "", "DataType:,Median", head]
+    for i, (well, name, nc, pc, values) in enumerate(plate, start=1):
+        lines.append(",".join(row(i, well, name, nc, pc, values)) + ",2000")
+    lines += ["", "DataType:,Count", head]
+    for i, (well, name, *_rest) in enumerate(plate, start=1):
+        counts = ["150"] * len(regions)
+        if well == "D1":
+            counts[5] = "35"                       # one weak bead region, for the demo
+        lines.append(f'"{i}(1,{well})",{name},' + ",".join(counts) + ",2000")
+    return "\n".join(lines) + "\n", lot
+
+
+# --- loading: a raw run or a vendor export, whichever was loaded last -------------
+
 def _forget_screen_typings() -> None:
-    """A new file is new patients: no typing may carry over by sample number."""
-    for key in [k for k in st.session_state
-                if str(k).startswith(("screen_rec_", "screen_don_"))]:
-        del st.session_state[key]
-    st.session_state.pop("_screen_find_applied", None)
+    """A new file is new patients: nothing may carry over by sample number."""
+    state = st.session_state
+    for key in [k for k in state if str(k).startswith(("screen_rec_", "screen_don_"))]:
+        del state[key]
+    state.pop("_screen_find_applied", None)
+    state.pop("_screen_decisions", None)
+    state.pop("_screen_records", None)
+    # Keys of per-sample widgets (decision table, record uploader) carry this
+    # generation, so a new file starts them empty.
+    state["_screen_gen"] = state.get("_screen_gen", 0) + 1
 
 
 def load_screen_example() -> None:
     _forget_screen_typings()
     st.session_state["screen"] = ("ok", split_samples(sniff_rows(SCREEN_EXAMPLE)))
     st.session_state["_screen_sig"] = "example"
+    st.session_state["screen_active"] = "export"
     st.session_state["screen_rec_1"] = SCREEN_EXAMPLE_RECIPIENT
     st.session_state["screen_don_1"] = SCREEN_EXAMPLE_DONOR
 
 
+def load_raw_example() -> None:
+    _forget_screen_typings()
+    text, lot = example_run()
+    st.session_state["screen_raw"] = ("example", parse_xponent_csv(text),
+                                      parse_bead_map(lot))
+    st.session_state["screen_active"] = "raw"
+    st.session_state.pop("screen_nc_well", None)
+    st.session_state.pop("screen_pc_well", None)
+    st.session_state["screen_rec_1"] = SCREEN_EXAMPLE_RECIPIENT
+    st.session_state["screen_don_1"] = SCREEN_EXAMPLE_DONOR
+
+
+def clear_screening() -> None:
+    _forget_screen_typings()
+    for key in ("screen", "_screen_sig", "screen_raw", "screen_active"):
+        st.session_state.pop(key, None)
+
+
+def raw_run_panel() -> None:
+    hint("The xPONENT CSV of a single antigen bead plate: one well per serum, plus "
+         "the negative (and positive) control serum wells. Bead regions are named by "
+         "the kit's <b>lot file</b> in ⚙ Reference data. Sample names in the file are "
+         "never shown: wells are listed by position.")
+    upload = st.file_uploader("xPONENT raw CSV", type=["csv", "txt"], key="screen_raw_file")
+    state = st.session_state
+    held = state.get("screen_raw")
+    if upload is not None:
+        signature = (upload.name, upload.size)
+        if not held or held[0] != signature:
+            _forget_screen_typings()
+            try:
+                run = parse_xponent_csv(upload.getvalue().decode("utf-8-sig",
+                                                                 errors="replace"))
+                state["screen_raw"] = (signature, run, None)
+            except ValueError as exc:
+                state["screen_raw"] = (signature, None, str(exc))
+            state["screen_active"] = "raw"
+            state.pop("screen_nc_well", None)
+            state.pop("screen_pc_well", None)
+    elif held and held[0] != "example" and state.get("_raw_upload_seen"):
+        clear_screening()                    # removed with the uploader's x
+    state["_raw_upload_seen"] = upload is not None
+    st.button("Load the synthetic example run (3 sera + controls)", on_click=load_raw_example,
+              key="screen_raw_example")
+
+
 def screening_file() -> None:
+    hint("A results export from the vendor software (HLA Fusion, MATCH IT!) or the "
+         "LIS, with one or many sera: a sample column groups the rows. Values are "
+         "taken as exported; the plate's controls are then reviewed in that software.")
     upload = st.file_uploader(
         "Screening export — single antigen bead results of one or many samples, "
         "negatives included (CSV, Excel or PDF)", type=UPLOAD_TYPES, key="screen_file")
@@ -2252,19 +2492,13 @@ def screening_file() -> None:
             except Exception as exc:  # noqa: BLE001 — show the user any parser fault
                 st.session_state["screen"] = ("error", f"Could not read the file: {exc}")
             st.session_state["_screen_sig"] = signature
-    elif st.session_state.get("_screen_sig") not in (None, "example"):
-        # The uploader's x: the file's data goes with it.
-        _forget_screen_typings()
-        st.session_state.pop("screen", None)
-        st.session_state.pop("_screen_sig", None)
-    left, right, _ = st.columns([2, 1, 3])
-    left.button("Load the synthetic example (3 samples)", on_click=load_screen_example,
-                key="screen_example")
-    if st.session_state.get("screen") and right.button("Clear", key="screen_clear"):
-        _forget_screen_typings()
-        st.session_state.pop("screen", None)
-        st.session_state.pop("_screen_sig", None)
-        st.rerun()
+            st.session_state["screen_active"] = "export"
+    elif st.session_state.get("_screen_sig") not in (None, "example") and \
+            st.session_state.get("_export_upload_seen"):
+        clear_screening()                    # removed with the uploader's x
+    st.session_state["_export_upload_seen"] = upload is not None
+    st.button("Load the synthetic example export (3 sera)", on_click=load_screen_example,
+              key="screen_example")
 
 
 def references_panel(keys: list[str] | None = None) -> None:
@@ -2283,218 +2517,657 @@ def references_panel(keys: list[str] | None = None) -> None:
                         f'</span></p>', unsafe_allow_html=True)
 
 
-def use_screen_sample(sample, recipient: list[str], donor: list[str]) -> None:
-    """Hand one sample (and its typings) to the crossmatch workflow."""
-    chosen = sample.panel.antibodies if not import_positives_only \
-        else sample.positives(mfi_cutoff.lowered())
-    converted, _ = antibodies_for_crossmatch(AntibodyImport(antibodies=chosen))
-    st.session_state["panel"] = sample.panel
-    loaded = {"antibody_text": "\n".join(f"{a.specificity},{a.mfi}" for a in converted)}
-    if recipient:
-        loaded["recipient_text"] = "\n".join(recipient)
-    if donor:
-        loaded["donor_text"] = "\n".join(donor)
-    st.session_state.update(loaded)
-    st.session_state["_screen_example_inputs"] = (
-        loaded if st.session_state.get("_screen_sig") == "example" else {})
-    for other, (_, default) in DEMO_INPUTS.items():
-        if other not in loaded and st.session_state.get(other) == default:
-            st.session_state[other] = ""
-    st.session_state["_screen_flash"] = (
-        f"{sample.name} loaded into ② Review"
-        + (" with its typings" if recipient or donor else "") + ".")
+def program_guide_panel(kind: str) -> None:
+    """🏥 What to check for the chosen program: each line with its reference."""
+    guide = PROGRAM_GUIDES[program]
+    lines = guide.vxm if kind == "vxm" else guide.screening
+    refs = list(dict.fromkeys(k for _, keys in lines for k in keys))
+    with st.expander(f"🏥  {guide.label} — what to check"
+                     + (f"  ·  {len(refs)} reference{'s' * (len(refs) != 1)}"
+                        if refs else "")):
+        st.markdown(f'<p class="hint">{html.escape(guide.focus)}</p>',
+                    unsafe_allow_html=True)
+        items = []
+        for text, keys in lines:
+            cites = ", ".join(
+                f'<a href="{html.escape(REFERENCES[k].url)}" target="_blank" '
+                f'rel="noopener">{html.escape(REFERENCES[k].short)}</a>' for k in keys)
+            items.append(f"<li>{html.escape(text)}"
+                         + (f' <span class="hint">({cites})</span>' if cites else "")
+                         + "</li>")
+        st.markdown(f'<ul class="guide">{"".join(items)}</ul>', unsafe_allow_html=True)
+        st.markdown(
+            f'<p class="hint">Cutoff for this program: <b>{html.escape(cutoff_text())}</b>'
+            f' · borderline {html.escape(mfi_cutoff.zone_text())} (🎚 at the top). '
+            "A pointer for review from the cited papers' own summaries; the "
+            "program's SOP decides.</p>", unsafe_allow_html=True)
+        if refs:
+            with st.popover("References", width="content"):
+                references_panel(refs)
+
+
+with vxm_guide:
+    program_guide_panel("vxm")
+with screen_guide:
+    program_guide_panel("screening")
 
 
 def copy_typing(target: str, source: str) -> None:
     st.session_state[target] = st.session_state.get(source, "")
 
 
-def screening_tab() -> None:
-    st.markdown("### Antibody screening review")
-    hint("A screening export with one or many sera. Each sample's positive beads "
-         "are listed with their MFI, then every positive bead is reviewed against "
-         "the eplet pattern of the whole panel: <b>likely false positive</b> (the "
-         "patient's own allele, or only self eplets) and <b>possible false "
-         "positive</b> (no eplet consistent with the panel explains it, or one "
-         "seen on that bead alone), each with its reason and published basis. "
-         "With a donor typing, every DSA is reviewed at allele level.")
-    screening_file()
-    state = st.session_state.get("screen")
-    if not state:
-        with st.expander(f"Published basis — {len(REFERENCES)} references"):
-            references_panel()
+@dataclass
+class Screening:
+    """Everything the four screening tabs show, computed once per run."""
+    imported: object = None              # ScreeningImport
+    error: str = ""
+    example: bool = False
+    lot_label: str = ""
+    limits: ControlLimits | None = None
+    reviews: dict = None                 # sample number -> ScreeningReview
+    number: int = 0                      # the sample being reviewed
+    run_date: str = ""
+
+
+def screen_gen() -> int:
+    return st.session_state.get("_screen_gen", 0)
+
+
+def sample_decisions(number: int) -> dict:
+    store = st.session_state.setdefault("_screen_decisions", {})
+    return store.setdefault((screen_gen(), number), {})
+
+
+def sample_records(number: int) -> list:
+    return st.session_state.get("_screen_records", {}).get((screen_gen(), number), [])
+
+
+def current_settings(scr: Screening) -> dict[str, str]:
+    """This run's kit, lot, instrument and value: compared with each record."""
+    return {"Kit": kit_info["Kit"], "Lot": kit_info["Lot"],
+            "Instrument": kit_info["Instrument"],
+            "Value": VALUE_SHORT[scr.imported.value_kind]}
+
+
+def run_controls_panel(scr: Screening) -> None:
+    """① for a raw run: control wells, value, limits -> the screening import."""
+    state = st.session_state
+    signature, run, lot = state["screen_raw"]
+    if run is None:
+        scr.error = lot or "Could not read the file."
         return
-    if state[0] == "error":
-        st.error(state[1])
+    scr.example = signature == "example"
+    lot_map = lot if scr.example else bead_map
+    scr.lot_label = ("synthetic example lot (invented regions)" if scr.example
+                     else bead_lot_label)
+    if not run.wells:
+        scr.error = "No wells found. Check for Location / Sample columns."
         return
-    imported = state[1]
-    if not imported.samples:
+    if lot_map is None:
+        st.info("Load the kit's **bead lot file** in ⚙ Reference data to name the "
+                "bead regions.")
+        st.button("Open ⚙ Reference data", on_click=go_to, args=("ref",), key="raw_to_ref")
+        return
+    if scr.example:
+        st.warning("Built-in **synthetic example run** with an invented lot map — not a "
+                   "patient and not a vendor lot file.")
+    guess_nc, guess_pc = guess_control_wells(run)
+    wells = [w.location for w in run.wells]
+
+    def well_label(location: str | None) -> str:
+        if location is None:
+            return "— none —"
+        role = (" · named like a negative control" if location == guess_nc else
+                " · named like a positive control" if location == guess_pc else "")
+        return f"Well {location}{role}"
+
+    st.markdown(f"##### Plate: {len(run.wells)} wells · block “{html.escape(run.data_type)}”"
+                f" · lot file {html.escape(scr.lot_label)}", unsafe_allow_html=True)
+    nc_col, pc_col, value_col = st.columns(3)
+    if state.get("screen_nc_well") not in [None] + wells:
+        state.pop("screen_nc_well", None)
+    nc = nc_col.selectbox("Negative control serum", [None] + wells, format_func=well_label,
+                          index=([None] + wells).index(guess_nc), key="screen_nc_well",
+                          help="Needed for NBG and for the bead-by-bead comparison "
+                               "with the negative control serum.")
+    pc_options = [None] + [w for w in wells if w != nc]
+    if state.get("screen_pc_well") not in pc_options:
+        state.pop("screen_pc_well", None)
+    pc = pc_col.selectbox("Positive control serum (optional)", pc_options,
+                          format_func=well_label,
+                          index=pc_options.index(guess_pc) if guess_pc in pc_options else 0,
+                          key="screen_pc_well")
+    kinds = ["nbg", "bc", "raw"] if nc else ["bc", "raw"]
+    if state.get("screen_value") not in kinds:
+        state.pop("screen_value", None)
+    value = value_col.selectbox(
+        "Value called", kinds, key="screen_value",
+        format_func=lambda k: {"nbg": "NBG (normalised)", "bc": "BC (NC bead subtracted)",
+                               "raw": "Raw MFI"}[k],
+        help="Which value your SOP reports, and its cutoff, follow the lot IFU. "
+             "NBG needs the negative control serum.")
+    with st.expander("Acceptance limits — set from your SOP and the lot IFU"):
+        l1, l2, l3, l4 = st.columns(4)
+        nc_max = l1.number_input("NC bead ≤", 0, 20000, DEFAULT_NC_BEAD_MAX, 50,
+                                 key="lim_nc", help="High background above this. Misra 2023 "
+                                 "took 500 or more as high; 0 = not checked.")
+        pc_min = l2.number_input("PC bead ≥", 0, 50000, DEFAULT_PC_BEAD_MIN, 100,
+                                 key="lim_pc", help="Placeholder; the IFU gives the value. "
+                                 "0 = not checked.")
+        count = l3.number_input("Bead count ≥", 0, 1000, MIN_BEAD_COUNT, 10, key="lim_count")
+        nc_serum = l4.number_input("NC serum bead ≤", 0, 20000, 0, 100, key="lim_ncs",
+                                   help="Raw MFI of the negative control serum on any "
+                                        "antigen bead. 0 = not checked.")
+    scr.limits = ControlLimits(int(count), int(nc_max) or None, int(pc_min) or None,
+                               int(nc_serum) or None)
+    try:
+        scr.imported = screening_run(run, lot_map, negative_serum=nc, positive_serum=pc,
+                                     value=value, limits=scr.limits, cutoff=mfi_cutoff)
+    except ValueError as exc:
+        scr.error = str(exc)
+
+
+def screening_data() -> Screening:
+    """① Run & controls: load, check controls, and build every serum's review."""
+    scr = Screening(reviews={})
+    raw_tab, export_tab = st.tabs(["📈  Luminex raw run (xPONENT CSV)",
+                                   "📄  Vendor software / LIS export"])
+    with raw_tab:
+        raw_run_panel()
+    with export_tab:
+        screening_file()
+    active = st.session_state.get("screen_active")
+    with st.container(border=True):
+        date_col, clear_col = st.columns([2, 1], vertical_alignment="bottom")
+        run_date = date_col.date_input("Test date of this run", value=None,
+                                       key="screen_run_date", format="YYYY-MM-DD",
+                                       help="Written on the report and the record files, "
+                                            "so later sera can be put in order.")
+        scr.run_date = run_date.isoformat() if run_date else ""
+        if active and clear_col.button("Clear the loaded file", key="screen_clear",
+                                       width="stretch"):
+            clear_screening()
+            st.rerun()
+        if active == "raw" and st.session_state.get("screen_raw"):
+            run_controls_panel(scr)
+        elif active == "export" and st.session_state.get("screen"):
+            state = st.session_state["screen"]
+            if state[0] == "error":
+                scr.error = state[1]
+            else:
+                scr.imported = state[1]
+                scr.example = st.session_state.get("_screen_sig") == "example"
+                st.markdown("##### Vendor / LIS export — values as exported")
+                if scr.example:
+                    st.warning("Built-in **synthetic example** — not a patient.")
+        else:
+            st.info("Load a raw run or an export above, or one of the synthetic examples.")
+    if scr.error:
+        st.error(scr.error)
+        scr.imported = None
+    if scr.imported is None:
+        return scr
+    if not scr.imported.samples:
         st.error("No specificity and MFI columns found. Check the file layout.")
-        return
-    example = st.session_state.get("_screen_sig") == "example"
-    if example:
-        st.warning("Built-in **synthetic example** — not a patient.")
-    if not eplet_table:
-        st.info("No eplet table: only the self-allele check can run. Choose one in "
-                "⚙ Reference (the illustrative demo table works with the "
-                "example).")
-    elif eplet_label.startswith("illustrative"):
-        st.warning("Eplets from the illustrative demo table — not for a patient.")
+        scr.imported = None
+        return scr
 
-    reviews = {s.number: review_screening(
-        s, mfi_cutoff, recipient_alleles=entries(f"screen_rec_{s.number}"),
-        donor_alleles=entries(f"screen_don_{s.number}"),
-        eplet_table=eplet_table or None, eplet_source=eplet_label)
-        for s in imported.samples}
+    imported = scr.imported
+    for s in imported.samples:
+        scr.reviews[s.number] = review_screening(
+            s, mfi_cutoff, recipient_alleles=entries(f"screen_rec_{s.number}"),
+            donor_alleles=entries(f"screen_don_{s.number}"),
+            eplet_table=eplet_table or None, eplet_source=eplet_label,
+            decisions=sample_decisions(s.number), value_kind=imported.value_kind)
+        records = sample_records(s.number)
+        if records:
+            scr.reviews[s.number].history = compare_history(
+                scr.reviews[s.number], s, records, current=current_settings(scr),
+                change_pct=st.session_state.get("screen_change_pct", DEFAULT_CHANGE_PCT))
 
-    st.markdown(f"#### {len(imported.samples)} sample(s) — positive at {cutoff_text()}")
+    if imported.run_checks:
+        st.markdown("##### Run controls")
+        checks_table(imported.run_checks)
+    st.markdown(f"##### {len(imported.samples)} sera — positive at {cutoff_text()} "
+                f"({VALUE_SHORT[imported.value_kind]})")
     rows = []
     for s in imported.samples:
-        positives, review = s.positives(mfi_cutoff), reviews[s.number]
+        review = scr.reviews[s.number]
+        checks = {c.item: c for c in s.checks}
         rows.append({
-            "Sample": s.name, "Positive": len(positives),
-            "Strongest MFI": positives[0].mfi if positives else None,
-            "Positive beads (MFI)": ", ".join(f"{a.label} {a.mfi}" for a in positives)
-            or "none",
-            "Borderline": (f"{sum(bool(b.borderline) for b in review.beads)} above · "
-                           f"{len(review.near)} below") if mfi_cutoff.borderline else "off",
-            "Likely FP": review.count(FP_LIKELY),
-            "Possible FP": review.count(FP_POSSIBLE),
-            "Typing entered": "✓" if review.recipient_typed else "",
+            "Serum": s.name, "Well": s.well or "—",
+            "NC bead": checks["NC bead"].value if "NC bead" in checks else "—",
+            "PC bead": checks["PC bead"].value if "PC bead" in checks else "—",
+            "Controls": ("⚠ review" if review.checks_to_review else "✓ pass")
+            if s.checks else "in vendor software",
+            "Positive": len(review.beads),
+            "Strongest": review.beads and max(b.mfi for b in review.beads) or None,
+            "Possible / likely FP": review.count(FP_POSSIBLE) + review.count(FP_LIKELY),
+            "QC excluded": len(s.qc_excluded),
         })
     st.dataframe(rows, width="stretch", hide_index=True,
                  height=min(38 + 35 * len(rows), 420))
-    st.caption(("Samples are numbered in file order. " if imported.by_sample_column else
+    st.caption(("Sera are numbered in plate order; control serum wells are not sera. "
+                if imported.source == "xponent" else
+                "Samples are numbered in file order. " if imported.by_sample_column else
                 "No sample column found: the file is read as one sample. ")
-               + "Sample IDs from the file are never shown or exported — type one "
-                 "below to find its number.")
+               + "Sample names from the file are never shown or exported — type one "
+                 "under the workspace bar to find its number.")
+    hint("Next: <b>② Bead review</b> — the positive beads of each serum, its "
+         "false-positive review and your decision.")
+    return scr
 
-    find_col, pick_col = st.columns([1, 2])
+
+def sample_picker(scr: Screening) -> None:
+    """Above the screening tabs: which serum ②, ③ and ④ show."""
+    imported = scr.imported
+    numbers = [s.number for s in imported.samples]
+    state = st.session_state
+    pick_col, find_col = st.columns([2, 1], vertical_alignment="bottom")
     typed = find_col.text_input("Find a sample by its ID", key="screen_find",
-                                placeholder="as written in the file")
+                                placeholder="as written in the file",
+                                help="Only searched for; never shown, stored or exported.")
     match = find_sample(imported, typed) if typed.strip() else None
     if typed.strip():
         if match is None:
             find_col.caption("Not in this file.")
-        else:
-            find_col.caption(f"That ID is **{match.name}**.")
-            if st.session_state.get("_screen_find_applied") != typed:
-                st.session_state["screen_pick"] = match.number
-                st.session_state["_screen_find_applied"] = typed
-    numbers = [s.number for s in imported.samples]
-    if st.session_state.get("screen_pick") not in numbers:
-        st.session_state["screen_pick"] = numbers[0]
-    number = pick_col.selectbox(
-        "Sample to review", numbers, key="screen_pick",
-        format_func=lambda n: f"Sample {n} — {len(imported.samples[n - 1].positives(mfi_cutoff))} positive")
-    sample, review = imported.samples[number - 1], reviews[number]
+        elif state.get("_screen_find_applied") != typed:
+            state["screen_pick"] = match.number
+            state["_screen_find_applied"] = typed
+    if state.get("screen_pick") not in numbers:
+        state["screen_pick"] = numbers[0]
 
-    st.markdown(f"#### {sample.name}")
-    metrics = st.columns(5 if review.donor_typed else 4)
+    def describe(n: int) -> str:
+        review = scr.reviews[n]
+        sample = imported.samples[n - 1]
+        return (f"{sample.name}" + (f" · well {sample.well}" if sample.well else "")
+                + f" · {len(review.final_beads)} positive"
+                + (" · ⚠ controls" if review.checks_to_review else ""))
+
+    scr.number = pick_col.selectbox("Serum to review", numbers, key="screen_pick",
+                                    format_func=describe)
+    if match is not None:
+        find_col.caption(f"That ID is **{match.name}**.")
+
+
+def decision_editor(review, number: int, value_name: str) -> None:
+    """The reviewer's call per positive bead. Keyed by a version that moves on
+    after each edit, so a stale edit never lands on a re-sorted row."""
+    state = st.session_state
+    version_key = f"_dec_ver_{screen_gen()}_{number}"
+    key = f"dec_{screen_gen()}_{number}_{state.get(version_key, 0)}"
+    labels = [b.label for b in review.beads]
+    with_nc = any(b.over_nc is not None for b in review.beads)
+
+    def apply() -> None:
+        decisions = sample_decisions(number)
+        for row, change in state[key]["edited_rows"].items():
+            if "Decision" in change and change["Decision"]:
+                decisions[labels[int(row)]] = change["Decision"]
+        state[version_key] = state.get(version_key, 0) + 1
+
+    rows = []
+    for b in review.beads:
+        row = {"Bead": b.label, value_name: b.mfi}
+        if with_nc:
+            row["× NC serum"] = None if b.over_nc is None else round(b.over_nc, 1)
+        row.update({"Borderline": "yes" if b.borderline else "",
+                    "Automatic review": b.verdict, "Decision": review.decision(b.label)})
+        rows.append(row)
+    st.data_editor(
+        rows, key=key, on_change=apply, hide_index=True, width="stretch",
+        disabled=[c for c in rows[0] if c != "Decision"],
+        column_config={"Decision": st.column_config.SelectboxColumn(
+            "Decision", options=list(DECISIONS), required=True,
+            help="positive: in the final list · unresolved: in the list, marked for "
+                 "follow-up · excluded: left out, and listed in the report with its reason")})
+
+
+def set_all_decisions(number: int, labels: list[str], decision: str | None) -> None:
+    decisions = sample_decisions(number)
+    for label in labels:
+        if decision is None:
+            decisions.pop(label, None)
+        else:
+            decisions[label] = decision
+    key = f"_dec_ver_{screen_gen()}_{number}"
+    st.session_state[key] = st.session_state.get(key, 0) + 1
+
+
+def use_screen_sample(sample, review, recipient: list[str], donor: list[str]) -> None:
+    """Hand one serum's FINAL list (and its typings) to the crossmatch."""
+    excluded = {b.label for b in review.excluded_beads}
+    kept = [a for a in sample.panel.antibodies if a.label not in excluded]
+    chosen = [a for a in kept if (not import_positives_only
+                                  or mfi_cutoff.lowered().positive(a.specificity, a.mfi))]
+    converted, _ = antibodies_for_crossmatch(AntibodyImport(antibodies=chosen))
+    st.session_state["panel"] = AntibodyImport(kept, method=sample.panel.method)
+    loaded = {"antibody_text": "\n".join(f"{a.specificity},{a.mfi}" for a in converted)}
+    if recipient:
+        loaded["recipient_text"] = "\n".join(recipient)
+    if donor:
+        loaded["donor_text"] = "\n".join(donor)
+    st.session_state.update(loaded)
+    example = (st.session_state.get("_screen_sig") == "example"
+               or (st.session_state.get("screen_raw") or ("",))[0] == "example")
+    st.session_state["_screen_example_inputs"] = loaded if example else {}
+    for other, (_, default) in DEMO_INPUTS.items():
+        if other not in loaded and st.session_state.get(other) == default:
+            st.session_state[other] = ""
+    st.session_state["_vxm_flash"] = (
+        f"{sample.name}: final positive list"
+        + (" and typings" if recipient or donor else "")
+        + f" loaded from 🧪 Antibody screening ({len(excluded)} excluded bead(s) left out).")
+    go_to("vxm")
+
+
+def bead_review_tab(scr: Screening) -> None:
+    imported = scr.imported
+    number = scr.number
+    sample, review = imported.samples[number - 1], scr.reviews[number]
+    value_name = VALUE_SHORT[imported.value_kind]
+    if scr.example:
+        st.warning("Built-in **synthetic example** — not a patient.")
+    if not eplet_table:
+        st.info("No eplet table: only the self-allele check can run. Choose one in "
+                "⚙ Reference data (the illustrative demo table works with the example).")
+    elif eplet_label.startswith("illustrative"):
+        st.warning("Eplets from the illustrative demo table — not for a patient.")
+
+    metrics = st.columns(4)
     metrics[0].metric("Positive beads", len(review.beads))
-    metrics[1].metric("Likely false positive", review.count(FP_LIKELY))
-    metrics[2].metric("Possible false positive", review.count(FP_POSSIBLE))
-    metrics[3].metric("Supported by eplets", review.count(FP_SUPPORTED))
-    if review.donor_typed:
-        metrics[4].metric("DSA to review", len(review.dsa))
+    metrics[1].metric("Final positive", len(review.final_beads),
+                      help="Positive beads not excluded by you")
+    metrics[2].metric("Possible / likely FP",
+                      review.count(FP_POSSIBLE) + review.count(FP_LIKELY))
+    metrics[3].metric("Controls", "review" if review.checks_to_review
+                      else ("pass" if review.checks else "—"))
 
-    st.markdown("##### Typings for this sample")
-    rec_col, don_col = st.columns(2, gap="large")
-    with rec_col:
-        st.text_area("Patient's HLA typing (one per line)", key=f"screen_rec_{number}",
-                     height=120, placeholder="A*01:01\nA*03:01\n…",
-                     help="Needed for the self-allele and self-eplet checks.")
-        st.button("Copy the recipient typing from ② Review", key=f"screen_cr_{number}",
-                  on_click=copy_typing, args=(f"screen_rec_{number}", "recipient_text"))
-    with don_col:
-        st.text_area("Donor's HLA typing — optional, for the DSA review",
-                     key=f"screen_don_{number}", height=120,
-                     help="2-field alleles allow the allele-level DSA review.")
-        st.button("Copy the donor typing from ② Review", key=f"screen_cd_{number}",
-                  on_click=copy_typing, args=(f"screen_don_{number}", "donor_text"))
-    use_col, note_col = st.columns([1, 2])
-    use_col.button("Use this sample for the crossmatch →", key=f"screen_use_{number}",
-                   type="primary", on_click=use_screen_sample,
-                   args=(sample, entries(f"screen_rec_{number}"),
-                         entries(f"screen_don_{number}")))
-    flash = st.session_state.pop("_screen_flash", None)
-    if flash:
-        note_col.success(flash)
+    if review.checks_to_review:
+        st.warning("**Controls to review for this serum:** " + md_safe("; ".join(
+            f"{c.item} {c.value} ({c.limit})" for c in review.checks_to_review)))
+    if review.checks:
+        with st.expander("Controls for this serum", expanded=bool(review.checks_to_review)):
+            checks_table(review.checks)
+
+    typed = bool(entries(f"screen_rec_{number}") or entries(f"screen_don_{number}"))
+    with st.expander("Typings for this serum — for the self and DSA checks",
+                     expanded=not typed):
+        rec_col, don_col = st.columns(2, gap="large")
+        with rec_col:
+            st.text_area("Patient's HLA typing (one per line)", key=f"screen_rec_{number}",
+                         height=120, placeholder="A*01:01\nA*03:01\n…",
+                         help="Needed for the self-allele and self-eplet checks.")
+            st.button("Copy the recipient typing from 🧬 vXM", key=f"screen_cr_{number}",
+                      on_click=copy_typing, args=(f"screen_rec_{number}", "recipient_text"))
+        with don_col:
+            st.text_area("Donor's HLA typing — optional, for the DSA review",
+                         key=f"screen_don_{number}", height=120,
+                         help="2-field alleles allow the allele-level DSA review.")
+            st.button("Copy the donor typing from 🧬 vXM", key=f"screen_cd_{number}",
+                      on_click=copy_typing, args=(f"screen_don_{number}", "donor_text"))
+        hint("Typings typed here stay with this file only; loading another file clears them.")
+
+    st.markdown("##### Positive beads — your decision")
+    if review.beads:
+        hint("Every positive bead stays in the final list until you decide otherwise. "
+             "<b>Excluded</b> beads are listed in the report with the reason.")
+        decision_editor(review, number, value_name)
+        b1, b2, _ = st.columns([1.2, 1.4, 2])
+        labels = [b.label for b in review.beads]
+        b1.button("Reset decisions", key=f"dec_reset_{number}", on_click=set_all_decisions,
+                  args=(number, labels, None), width="stretch")
+        likely = [b.label for b in review.beads if b.verdict == FP_LIKELY]
+        if likely:
+            b2.button(f"Mark {len(likely)} likely FP unresolved", key=f"dec_likely_{number}",
+                      on_click=set_all_decisions, args=(number, likely, DECISION_UNRESOLVED),
+                      width="stretch")
+        st.markdown("##### Why — automatic review and published basis")
+        with_nc = any(b.over_nc is not None for b in review.beads)
+        review_table(["Bead", value_name, "Review"] + (["× NC serum"] if with_nc else [])
+                     + ["Decision", "Reason and published basis"], [
+            review_row(f"{b.label} · {b.hla_class}", b.mfi, VERDICT_TAG[b.verdict],
+                       b.verdict, b.reasons, b.refs, borderline=bool(b.borderline),
+                       after=([f'<td class="n">{"—" if b.over_nc is None else f"{b.over_nc:.1f}"}'
+                               f'<div class="basis">raw {b.raw:.0f} / {b.nc_serum:.0f}</div></td>'
+                               if b.over_nc is not None else '<td class="n">—</td>']
+                              if with_nc else [])
+                       + [f"<td>{tag(review.decision(b.label), DECISION_TAG[review.decision(b.label)])}</td>"])
+            for b in review.beads])
     else:
-        note_col.caption("Loads this sample's full bead panel and the typings above "
-                         "into ② Review. Typings typed here stay with this file only; "
-                         "loading another file clears them.")
-    left = st.container()
-    with left:
-        st.markdown("##### Positive beads — false-positive review")
-        if review.beads:
-            review_table(["Bead", "MFI", "Review", "Reason and published basis"], [
-                review_row(f"{b.label} · {b.hla_class}", b.mfi, VERDICT_TAG[b.verdict],
-                           b.verdict, b.reasons, b.refs, borderline=bool(b.borderline))
-                for b in review.beads])
+        st.info(f"No bead at {cutoff_text()}.")
+    if review.near:
+        st.warning("**Just under the cutoff** (borderline negative, not called "
+                   "positive): " + md_safe(", ".join(
+                       f"{label} {mfi} (cutoff {cut})" for label, mfi, cut in review.near)))
+    if sample.qc_excluded:
+        with st.expander(f"{len(sample.qc_excluded)} bead(s) left out on QC — not called"):
+            st.write("\n".join(f"- {md_safe(e)}" for e in sample.qc_excluded))
+    if review.donor_typed:
+        st.markdown("##### Donor-specific antibodies — allele-level review")
+        if review.dsa:
+            review_table(["Donor", "Antibody", "MFI", "Review", "Reason and published basis"], [
+                review_row(d.antibody, d.mfi or "—", DSA_TAG[d.verdict], d.verdict,
+                           d.reasons, d.refs, extra=[d.donor_entry],
+                           borderline=bool(d.borderline))
+                for d in review.dsa])
         else:
-            st.info(f"No bead at {cutoff_text()}.")
-        if review.near:
-            st.warning("**Just under the cutoff** (borderline negative, not called "
-                       "positive): " + md_safe(", ".join(
-                           f"{label} {mfi} (cutoff {cut})" for label, mfi, cut in review.near)))
-        if review.donor_typed:
-            st.markdown("##### Donor-specific antibodies — allele-level review")
-            if review.dsa:
-                review_table(["Donor", "Antibody", "MFI", "Review", "Reason and published basis"], [
-                    review_row(d.antibody, d.mfi or "—", DSA_TAG[d.verdict], d.verdict,
-                               d.reasons, d.refs, extra=[d.donor_entry],
-                               borderline=bool(d.borderline))
-                    for d in review.dsa])
-            else:
-                st.success("No antibody at or above the cutoff meets the donor.")
-            if review.near_dsa:
-                st.warning("**Donor-specific antibody just under the cutoff** (not "
-                           "called): " + md_safe(", ".join(review.near_dsa)))
-            if review.unmapped_donor:
-                st.caption("Donor entries without serology (not compared): "
-                           + md_safe(", ".join(review.unmapped_donor)))
-        for note in review.notes:
-            st.caption(note)
-        if sample.panel.skipped:
-            with st.expander(f"{len(sample.panel.skipped)} rows not read"):
-                st.dataframe([{"Row": r.source_row, "Reason": r.reason}
-                              for r in sample.panel.skipped],
-                             width="stretch", hide_index=True)
-        hint("A lead for review, not a call: confirm with "
-             "acid-treated beads or iBeads, a second vendor, adsorption or a "
-             "cell-based crossmatch under the laboratory's SOP.")
+            st.success("No antibody at or above the cutoff meets the donor.")
+        if review.near_dsa:
+            st.warning("**Donor-specific antibody just under the cutoff** (not "
+                       "called): " + md_safe(", ".join(review.near_dsa)))
+        if review.unmapped_donor:
+            st.caption("Donor entries without serology (not compared): "
+                       + md_safe(", ".join(review.unmapped_donor)))
+    for note in review.notes:
+        st.caption(note)
+    if sample.panel.skipped:
+        with st.expander(f"{len(sample.panel.skipped)} rows not read"):
+            st.dataframe([{"Row": r.source_row, "Reason": r.reason}
+                          for r in sample.panel.skipped], width="stretch", hide_index=True)
 
-    st.markdown("##### Screening report")
-    st.text_area("Comments for the screening report", key="screen_comments", height=80,
-                 placeholder="Reviewer's comments — no patient identifiers")
-    settings = [("Software", _engine.SOFTWARE), ("MFI cutoff", mfi_cutoff.describe()),
-                ("Cutoff table", mfi_cutoff.source or "none (one cutoff)"),
-                ("Borderline zone", mfi_cutoff.zone_text()),
-                ("Eplet table", eplet_label if eplet_table else "none"),
-                ("Serology source", serology_source()),
-                ("Sample IDs", "not included; samples numbered in file order")]
-    if example:
-        settings.append(("Input data", "BUILT-IN SYNTHETIC EXAMPLE"))
+    final_list_box(scr)
+    hint("A lead for review, not a call: confirm with acid-treated beads or iBeads, a "
+         "second vendor, adsorption or a cell-based crossmatch under the laboratory's SOP.")
+
+
+def final_list_box(scr: Screening) -> None:
+    number = scr.number
+    sample, review = scr.imported.samples[number - 1], scr.reviews[number]
+    with st.container(border=True, key="final_list"):
+        st.markdown(f"##### Final positive list — {sample.name}")
+        groups = final_antigens(review)
+        cols = st.columns(2)
+        for col, klass in zip(cols, ("Class I", "Class II")):
+            col.markdown(f"**{klass}**<br><span class='mono'>"
+                         + html.escape(", ".join(groups[klass]) or "none") + "</span>",
+                         unsafe_allow_html=True)
+        if groups["Other"]:
+            st.caption("No serologic equivalent: " + md_safe(", ".join(groups["Other"])))
+        if review.excluded_beads:
+            st.caption("Excluded by you: " + md_safe(", ".join(
+                b.label for b in review.excluded_beads)))
+        st.button("Use this final list for the crossmatch →", key=f"screen_use_{number}",
+                  type="primary", on_click=use_screen_sample,
+                  args=(sample, review, entries(f"screen_rec_{number}"),
+                        entries(f"screen_don_{number}")))
+        hint("Sends the final positive list, the full bead panel (excluded beads left "
+             "out) and the typings above to 🧬 Virtual crossmatch → ② Review.")
+
+
+def record_settings(scr: Screening, sample) -> list[tuple[str, str]]:
+    return [("Software", _engine.SOFTWARE), ("Test date", scr.run_date),
+            ("Program", PROGRAMS[program]), ("Kit", kit_info["Kit"]), ("Lot", kit_info["Lot"]),
+            ("Instrument", kit_info["Instrument"]),
+            ("Value", VALUE_SHORT[scr.imported.value_kind]),
+            ("Cutoff", mfi_cutoff.describe()),
+            ("Source", "xPONENT raw run" if scr.imported.source == "xponent"
+             else "vendor / LIS export"),
+            ("Serum", sample.name + (f", well {sample.well}" if sample.well else ""))]
+
+
+def history_tab(scr: Screening) -> None:
+    number = scr.number
+    sample, review = scr.imported.samples[number - 1], scr.reviews[number]
+    state = st.session_state
+    st.markdown(f"#### {sample.name} — compared with earlier sera")
+    hint("Each serum can be saved as a <b>record file</b> (CSV: every bead, its value, "
+         "the call and your decision; no name or identifier — file it with the "
+         "patient's chart). Load this patient's earlier records here to see what is "
+         "new, gone, rising or falling. They are read in memory only.")
+    gen, store = screen_gen(), state.setdefault("_screen_records", {})
+    key = f"screen_hist_{gen}_{number}"
+    shown = state.setdefault("_hist_shown", {})
+    uploads = st.file_uploader("Earlier record files of this patient", type=["csv"],
+                               accept_multiple_files=True, key=key)
+    if uploads:
+        records, errors = [], []
+        for upload in uploads:
+            try:
+                records.append(parse_screening_record(
+                    upload.getvalue().decode("utf-8-sig", errors="replace"), upload.name))
+            except ValueError as exc:
+                errors.append(str(exc))
+        store[(gen, number)] = records
+        for error in errors:
+            st.error(md_safe(error))
+    elif shown.get(key) and store.get((gen, number)):
+        store.pop((gen, number), None)          # removed with the uploader's x
+    elif store.get((gen, number)):
+        st.caption(f"Using {len(store[(gen, number)])} record(s) loaded earlier for this "
+                   "serum. Upload again to replace.")
+    for other in list(shown):
+        shown[other] = False
+    shown[key] = bool(uploads)
+    # The reviews were built in ① before this upload was read: refresh this one.
+    records = store.get((gen, number), [])
+    review.history = (compare_history(
+        review, sample, records, current=current_settings(scr),
+        change_pct=state.get("screen_change_pct", DEFAULT_CHANGE_PCT)) if records else None)
+
+    st.slider("A change counts at ± % of the earlier value", 5, 100, DEFAULT_CHANGE_PCT, 5,
+              key="screen_change_pct",
+              help="Default 25%: MFI varied about 25% between laboratories on one SOP "
+                   "(Reed 2013). Set it from your own laboratory's reproducibility data. "
+                   "Only beads positive now or before are classed as rising or falling.")
+    history = review.history
+    if history is None or not history.records:
+        st.info("No earlier record loaded for this serum.")
+    else:
+        counts = [(s, history.count(s)) for s in (TREND_NEW, TREND_UP, TREND_DOWN, TREND_GONE)]
+        cols = st.columns(4)
+        for col, (status, n) in zip(cols, counts):
+            col.metric(status.capitalize(), n)
+        for text, refs in history.warnings:
+            st.markdown(f'<div class="warnbox">⚠ {html.escape(text)}'
+                        f'<div class="basis">{basis_links(refs)}</div></div>',
+                        unsafe_allow_html=True)
+        show_all = st.toggle("Show every bead (off: positives and changes only)",
+                             key="hist_all")
+        trends = history.trends if show_all else [
+            t for t in history.trends if t.is_positive or t.was_positive
+            or t.status not in (TREND_NEGATIVE, TREND_NOT_BEFORE, TREND_NOT_NOW)]
+        esc = html.escape
+        review_table(["Bead"] + [esc(r.label) for r in history.records]
+                     + ["Now", "Change", "Status"], [
+            [f'<td class="b">{esc(t.label)}</td>']
+            + [f'<td class="n">{"—" if v is None else v}</td>' for v in t.history]
+            + [f'<td class="n"><b>{"—" if t.current is None else t.current}</b></td>',
+               f'<td class="n">{"—" if t.pct is None else f"{t.change:+d} ({t.pct:+.0f}%)"}</td>',
+               f"<td>{tag(t.status, TREND_TAG[t.status])}</td>"] for t in trends])
+        hint("Records are put in order by their test date. MFI depends on the kit, lot, "
+             "instrument and value type, so a record that differs in any of them is "
+             "flagged above.")
+    st.markdown("##### Save this serum as a record")
+    if not scr.run_date:
+        st.caption("Set the run's test date in ① Run & controls first, so the record "
+                   "can be put in order later.")
+    st.download_button(
+        f"⬇  Record of {sample.name} (CSV)",
+        screening_record_csv(review, sample, settings=record_settings(scr, sample)),
+        file_name=f"hla_screening_record_{scr.run_date or 'undated'}_sample{number}.csv",
+        mime="text/csv", key="record_csv_hist")
+
+
+def screen_report_settings(scr: Screening) -> list[tuple[str, str]]:
+    imported = scr.imported
+    limits = scr.limits
+    rows = [("Software", _engine.SOFTWARE), ("Test date", scr.run_date or "not given"),
+            ("Program", PROGRAMS[program]), ("Kit", kit_info["Kit"]), ("Lot", kit_info["Lot"] or "not given"),
+            ("Instrument", kit_info["Instrument"] or "not given"),
+            ("Source", "xPONENT raw run" if imported.source == "xponent"
+             else "vendor software / LIS export (values as exported)")]
+    if imported.source == "xponent":
+        rows.append(("Lot file", scr.lot_label))
+        if limits is not None:
+            rows.append(("Control limits", "; ".join(
+                [f"NC bead <= {limits.nc_bead_max}" if limits.nc_bead_max else
+                 "NC bead not checked",
+                 f"PC bead >= {limits.pc_bead_min}" if limits.pc_bead_min else
+                 "PC bead not checked",
+                 f"bead count >= {limits.min_count}",
+                 f"NC serum <= {limits.nc_serum_max}" if limits.nc_serum_max else
+                 "NC serum beads not checked"])))
+    rows += [("Value", VALUE_LABELS[imported.value_kind]),
+             ("MFI cutoff", mfi_cutoff.describe()),
+             ("Cutoff table", mfi_cutoff.source or "none (one cutoff)"),
+             ("Borderline zone", mfi_cutoff.zone_text()),
+             ("Eplet table", eplet_label if eplet_table else "none"),
+             ("Serology source", serology_source()),
+             ("Sample IDs", "not included; sera numbered in plate / file order")]
+    if scr.example:
+        rows.append(("Input data", "BUILT-IN SYNTHETIC EXAMPLE"))
+    return rows
+
+
+def screen_report_tab(scr: Screening) -> None:
+    number = scr.number
+    imported = scr.imported
+    sample, review = imported.samples[number - 1], scr.reviews[number]
+    st.markdown("#### Screening report")
+    hint("Per serum, in sign-out order: summary, <b>final positive list</b>, controls, "
+         "positive beads with the automatic review and <b>your decision</b>, change from "
+         "earlier sera, DSA review, interpretation with numbered references, then the "
+         "assay settings, your comments and a sign-off line. No sample name or patient "
+         "identifier is printed.")
+    with st.expander("Interpretation written into the report for " + sample.name,
+                     expanded=True):
+        for text, refs in screening_comments(review):
+            st.markdown(f'<p class="ref">• {html.escape(text)} '
+                        f'<span class="basis">{basis_links(refs) if refs else ""}</span></p>',
+                        unsafe_allow_html=True)
+    st.text_area("Reviewer's comments", key="screen_comments", height=90,
+                 placeholder="e.g. Confirmed with a second kit; DR4 excluded after "
+                             "acid-treated beads — no patient identifiers")
+    settings = screen_report_settings(scr)
+    with st.expander("Assay and settings printed on the report"):
+        st.dataframe([{"Setting": k, "Value": v} for k, v in settings],
+                     hide_index=True, width="stretch")
     stamp_now = build_screening_report([], settings=settings).generated
     stamp = stamp_now[:16].replace("-", "").replace(":", "").replace("T", "_")
-    one, every, _ = st.columns([1, 1, 2])
+    comments = st.session_state.get("screen_comments", "")
+    one, every, record = st.columns(3)
     try:
         one.download_button(
             f"⬇  {sample.name} (PDF)", screening_report_to_pdf(build_screening_report(
-                [review], settings=settings,
-                comments=st.session_state.get("screen_comments", ""))),
+                [review], settings=settings, comments=comments,
+                run_checks=imported.run_checks, program=program)),
             file_name=f"hla_screening_sample{number}_{stamp}.pdf",
-            mime="application/pdf", type="primary", key="screen_pdf_one")
+            mime="application/pdf", type="primary", key="screen_pdf_one", width="stretch")
         every.download_button(
-            f"⬇  All {len(imported.samples)} samples (PDF)",
+            f"⬇  All {len(imported.samples)} sera (PDF)",
             screening_report_to_pdf(build_screening_report(
-                list(reviews.values()), settings=settings,
-                comments=st.session_state.get("screen_comments", ""))),
+                list(scr.reviews.values()), settings=settings, comments=comments,
+                run_checks=imported.run_checks, program=program)),
             file_name=f"hla_screening_all_{stamp}.pdf", mime="application/pdf",
-            key="screen_pdf_all")
+            key="screen_pdf_all", width="stretch")
     except RuntimeError as exc:
         st.error(str(exc))
+    record.download_button(
+        f"⬇  Record of {sample.name} (CSV)",
+        screening_record_csv(review, sample, settings=record_settings(scr, sample)),
+        file_name=f"hla_screening_record_{scr.run_date or 'undated'}_sample{number}.csv",
+        mime="text/csv", key="record_csv_report", width="stretch")
     with st.expander(f"Published basis — {len(review.cited)} references cited for "
                      f"{sample.name} (all {len(REFERENCES)} below)"):
         references_panel(review.cited)
@@ -2502,5 +3175,57 @@ def screening_tab() -> None:
         references_panel([k for k in REFERENCES if k not in review.cited])
 
 
-with tab_screen:
-    screening_tab()
+def screening_status(scr: Screening) -> None:
+    imported = scr.imported
+    if imported is None:
+        load_value, load_css = "load a raw run or an export", ""
+        control_value, control_css = "—", ""
+        review_value, review_css = "—", ""
+    else:
+        load_value = (f"{len(imported.samples)} sera · "
+                      + ("raw run" if imported.source == "xponent" else "export")
+                      + f" · {VALUE_SHORT[imported.value_kind]}"
+                      + (" · <b>example</b>" if scr.example else ""))
+        load_css = "warn" if scr.example else "ok"
+        to_review = sum(bool(r.checks_to_review) for r in scr.reviews.values())
+        run_review = any(c.status == CONTROL_REVIEW for c in imported.run_checks)
+        if imported.source != "xponent":
+            control_value, control_css = "reviewed in the vendor software", ""
+        elif to_review or run_review:
+            control_value = (f"{to_review} serum(s) to review"
+                             + (" · run" if run_review else ""))
+            control_css = "warn"
+        else:
+            control_value, control_css = "all within limits", "ok"
+        decided = sum(len(sample_decisions(n)) for n in scr.reviews)
+        positives = sum(len(r.beads) for r in scr.reviews.values())
+        review_value = f"{decided} of {positives} positive beads decided"
+        review_css = "ok" if positives and decided >= positives else ""
+    arrow = '<span class="arrow">→</span>'
+    st.markdown('<div class="flow">' + stage("① Run", load_value, load_css) + arrow
+                + stage("Controls", control_value, control_css) + arrow
+                + stage("② Review", review_value, review_css) + arrow
+                + stage("④ Report", "ready" if imported else "—",
+                        "ok" if imported else "") + "</div>", unsafe_allow_html=True)
+
+
+with sc_run:
+    screening = screening_data()
+with screen_status:
+    screening_status(screening)
+if screening.imported is not None:
+    with screen_picker:
+        sample_picker(screening)
+    with sc_review:
+        bead_review_tab(screening)
+    with sc_history:
+        history_tab(screening)
+    with sc_report:
+        screen_report_tab(screening)
+else:
+    for tab in (sc_review, sc_history, sc_report):
+        with tab:
+            st.info("Load a run or an export in ① Run & controls first.")
+    with sc_report:
+        with st.expander(f"Published basis — {len(REFERENCES)} references"):
+            references_panel()

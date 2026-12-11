@@ -41,11 +41,18 @@ of the reasoning, and exports a signed-off-ready PDF and XML report.
 - **Match grade.** Solid organ: HvG antigen mismatches (A/B/DR 0–6). HSCT:
   bidirectional allele match grade (8/8, 10/10, 12/12). Eplet mismatch and an
   antibody-eplet analysis with the lab's HLA Eplet Registry table.
-- **Antibody screening.** A multi-sample screening export: positive beads
-  with MFI per sample, a false-positive review of each bead against the
-  panel's eplet pattern (self allele, self eplets, unexplained or single-bead
-  reactivity), and an allele-level DSA review — each reason linked to
-  published references.
+- **Antibody screening** (its own workspace). A Luminex xPONENT raw run or a
+  vendor / LIS export of one or many sera: run controls (negative and
+  positive control sera and beads, bead counts), a false-positive review of
+  each positive bead against the panel's eplet pattern, the reviewer's
+  decision per bead and the FINAL positive list, an allele-level DSA review,
+  and a comparison with earlier sera from saved records — each reason linked
+  to published references.
+- **Transplant programs.** HSCT (bone marrow) or a solid organ (kidney,
+  liver, heart, lung, pancreas, intestine), chosen once for both workspaces:
+  each program keeps its own MFI cutoff and borderline zone (or its rows of
+  the lab's cutoff table), and the app lists what to check for it with the
+  published basis.
 - **Reports.** Crossmatch report (PDF + XML), HLA typing report (PDF, with
   cPRA entered by the user) and HLA match report (PDF: donor vs recipient
   typing for HSCT or solid organ, with an optional eplet comparison), each
