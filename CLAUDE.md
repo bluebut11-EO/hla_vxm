@@ -37,33 +37,49 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   three builds to the GitHub release.
 
 ## App layout (`app.py`)
-- Sidebar: 1 · Case (transplant, relationship, loci), 2 · Analysis (MFI
-  cutoff, borderline zone, DQ/DP mode, positives only), and the active
-  reference data.
-- A status strip (Data -> Review -> Result -> Report) above six tabs:
-  ① Data (identifiers, typing files, antibody report, Luminex raw),
-  ② Review (the three input boxes, typing comparison),
-  ③ Results (verdict, key metrics; Crossmatch & DSA / Typing trace /
-  Match grade / Eplets), ④ Reports (Crossmatch report: PDF + XML;
-  Match report; Typing report), ⑤ Antibody screening (a menu of its own,
-  see below), ⚙ Reference (IMGT WMDA, eplet table, cutoff table, NMDP
-  codes, lot file).
-- Tab labels are short ("④ Reports", "⚙ Reference") so six fit one row at
-  1280 px; in-app pointers use the same short names.
-- The stage tabs sit in `st.container(key="stage_tabs")` and the CSS
-  pins THAT tab bar under the header (`position: sticky`); nested tabs
-  scroll normally. The transparent elements above it inherit the theme
-  background so the bar is opaque in light and dark themes.
-- That bar is styled as a pill menu (larger labels, red gradient on the
-  selected stage; scrolls sideways on phones). Its selectors use the full
-  direct-child chain from `.st-key-stage_tabs`: a descendant selector
-  would also restyle the nested tabs inside each stage.
+- THREE WORKSPACES at the top (`WORKSPACES`, a segmented control):
+  🧬 Virtual crossmatch, 🧪 Antibody screening, ⚙ Reference data. All three
+  are BUILT ON EVERY RUN and the inactive ones hidden with CSS
+  (`.st-key-ws_<name>{display:none}`): a widget that is not built loses its
+  value, so switching must not skip building. `go_to(ws)` switches.
+- Settings sit in pop-overs under the workspace bar (reachable on a phone):
+  🏥 Program (both workspaces), 🎚 MFI cutoff + borderline zone (both,
+  PER PROGRAM), 🧬 Case (vXM only, `case_box`: relationship, grade, DQ/DP
+  mode, positives only). The sidebar shows only the reference data in use.
+- vXM: a status strip (Data -> Review -> Result -> Report), the program
+  checklist, then ① Data (identifiers, typing files, recipient antibodies),
+  ② Review (the three input boxes, typing comparison), ③ Results (verdict;
+  Crossmatch & DSA / Typing trace / Match grade / Eplets), ④ Reports
+  (Crossmatch report PDF + XML; Match report; Typing report).
+- Screening: status strip, program checklist, sample picker, then
+  ① Run & controls ② Bead review ③ History ④ Report (see below).
+- The stage tab bars (`stage_tabs`, `screen_tabs`) are pinned under the
+  header (`position: sticky`) and styled as a pill menu; their selectors use
+  the full direct-child chain from `.st-key-…` (via `:is(...)`): a
+  descendant selector would also restyle the nested tabs.
 - ⚙ Reference data is FILLED FIRST in code though shown last: every other
   stage reads the serology source and tables it sets.
 - Results are recomputed on every change (`run_analysis`); there is no run
   button, so nothing on screen can be stale.
 - "Use as … →" also stores the full bead panel (`panel`, negatives
-  included) for the antibody eplet analysis, from a report or Luminex raw.
+  included) for the antibody eplet analysis.
+
+## Transplant programs (`PROGRAMS`, `PROGRAM_GUIDES`, `program_transplant`)
+- HSCT (bone marrow), kidney, liver, heart, lung, pancreas, intestine,
+  other. `program_transplant` gives the comparison convention (HSCT = allele
+  grade both directions; the rest = solid organ, HvG).
+- Each program keeps its OWN cutoff and zone: the values live in
+  `_program_cutoffs` (a plain dict, since an unshown slider forgets) and
+  seed the slider keys `cutoff_<program>` / `zone_<program>`. Never invent
+  a program's default: every program starts at the general default.
+- A cutoff table may have a Program column (`parse_cutoff_table(rows,
+  program)`): program row > "Solid organ" row (all but HSCT) > blank/"All"
+  row. An unknown program name is listed as a problem.
+- `ProgramGuide`: what to check per program for vXM and for screening, each
+  line with reference keys, written from the cited paper's own summary. A
+  program without its own consensus says so; never fill one from memory.
+  Shown in both workspaces and as "Program checks" in the screening PDF;
+  both reports and the screening record name the program.
 
 ## Domain logic (so edits stay correct)
 - A donor allele (e.g. `A*02:01`) maps to a serologic antigen (`A2`).
@@ -217,7 +233,7 @@ logic implemented in well-structured Python. Favor readability over cleverness.
   from it is "indeterminate", and a total over such a locus says
   "(incomplete)" so its count is never read as complete.
 
-## Antibody screening (`split_samples`, `review_screening`, ⑤ in the app)
+## Antibody screening (`split_samples`, `review_screening`, `screening_run`, 🧪 workspace)
 - A screening export of one or many sera: rows are grouped by a sample
   column (`SAMPLE_HEADERS`; a blank cell belongs to the sample above). Each
   sample keeps its FULL panel, negatives included.
@@ -243,6 +259,21 @@ logic implemented in well-structured Python. Favor readability over cleverness.
 - `REFERENCES`: every entry was checked against PubMed (PMID + DOI). Add a
   reference only after checking it the same way; never cite from memory.
   Reasons carry reference keys; the PDF numbers them, the app links DOIs.
+- Two inputs: a vendor / LIS export, or an xPONENT RAW RUN with the lab's lot
+  file (`screening_run`): control wells guessed by name (`guess_control_wells`)
+  and confirmed by the user; value NBG (needs the NC serum), BC, raw or MFI;
+  run checks (lot coverage, NC and PC sera) and per-serum checks (NC bead,
+  PC bead, PC/NC, bead count) against `ControlLimits`. QC-flagged beads are
+  set aside (`qc_excluded`), never silently called.
+- The reviewer decides each positive bead: positive / unresolved / excluded
+  (`decisions`). The FINAL positive list = every positive bead not excluded;
+  "Use this final list for the crossmatch" sends exactly that.
+- Records (`screening_record_csv`, `parse_screening_record`): one serum's
+  beads, values, calls and decisions plus settings (kit, lot, instrument,
+  value, program); NO identifiers. `compare_history` against earlier records:
+  new / rising / falling / gone / stable (change % set by the user, default
+  25 % after Reed 2013), warnings for a kit, lot, value or instrument change
+  and a possible prozone (strong antibody falling >= 75 %, Guidicelli 2013).
 - It is an interpretation aid; confirmation (acid-treated beads / iBeads,
   second vendor, adsorption, cell-based crossmatch) is the lab's.
 - "Use this sample for the crossmatch" hands the panel and typings to ②;

@@ -1097,6 +1097,53 @@ DEFAULT_BORDERLINE = 0.20
 BORDERLINE_POSITIVE = "borderline positive"   # at or above the cutoff, within the zone
 BORDERLINE_NEGATIVE = "borderline negative"   # under the cutoff, within the zone
 
+# --- transplant programs ------------------------------------------------------------
+# A lab serves several programs, and their SOPs differ: which antibodies
+# matter (HSCT: only those against the donor's mismatched HLA, host-versus-
+# graft), how a positive is used (kidney: unacceptable antigens and cPRA) and
+# often the MFI cutoff itself. The program picks the comparison convention
+# (HSCT = allele grade, both directions; solid organ = antigen mismatch, HvG)
+# and, through a cutoff table with a Program column, its own cutoffs.
+PROGRAMS = {
+    "hsct": "HSCT (bone marrow / stem cells)",
+    "kidney": "Kidney", "liver": "Liver", "heart": "Heart", "lung": "Lung",
+    "pancreas": "Pancreas", "intestine": "Intestine",
+    "other": "Other solid organ",
+}
+SOLID_ORGAN = "solid"        # a cutoff-table row for every solid-organ program
+_PROGRAM_ALIASES = {
+    "HSCT": "hsct", "HCT": "hsct", "BMT": "hsct", "BM": "hsct", "SCT": "hsct",
+    "BONE MARROW": "hsct", "MARROW": "hsct", "STEM CELL": "hsct",
+    "STEM CELLS": "hsct", "HEMATOPOIETIC": "hsct", "HAEMATOPOIETIC": "hsct",
+    "KIDNEY": "kidney", "RENAL": "kidney", "KIDNEY-PANCREAS": "pancreas",
+    "LIVER": "liver", "HEPATIC": "liver", "HEART": "heart", "CARDIAC": "heart",
+    "LUNG": "lung", "HEART-LUNG": "lung", "PANCREAS": "pancreas", "ISLET": "pancreas",
+    "INTESTINE": "intestine", "BOWEL": "intestine", "SMALL BOWEL": "intestine",
+    "OTHER": "other",
+    "SOLID": SOLID_ORGAN, "SOLID ORGAN": SOLID_ORGAN, "SOT": SOLID_ORGAN,
+    "ORGAN": SOLID_ORGAN, "ORGANS": SOLID_ORGAN,
+    "ALL": "", "ANY": "", "*": "",
+}
+_PROGRAM_HEADERS = ("PROGRAM", "PROGRAMME", "ORGAN", "TRANSPLANT", "TRANSPLANT TYPE")
+
+
+def program_transplant(program: str) -> str:
+    """'hsct' or 'solid_organ': the comparison convention of a program."""
+    return "hsct" if program == "hsct" else "solid_organ"
+
+
+def program_key(text: str) -> str | None:
+    """A program name as a lab writes it -> a PROGRAMS key, SOLID_ORGAN, ''
+    (every program) or None (not a program name)."""
+    name = re.sub(r"[\s_]+", " ", text.strip().upper()).strip()
+    if not name:
+        return ""
+    if name.lower() in PROGRAMS:
+        return name.lower()
+    name = re.sub(r"\s*(TRANSPLANT(ATION)?|TX|PROGRAMM?E?)$", "", name).strip()
+    return _PROGRAM_ALIASES.get(name)
+
+
 # Names a lab may write in its cutoff table -> the key used here.
 _CUTOFF_ALIASES = {
     "A": "A", "B": "B", "C": "C", "CW": "C",
@@ -1218,16 +1265,82 @@ def as_cutoffs(cutoff: "int | float | MfiCutoffs | None") -> MfiCutoffs:
     return MfiCutoffs(DEFAULT_MFI_CUTOFF if cutoff is None else int(cutoff))
 
 
-def parse_cutoff_table(rows: list[list[str]]) -> tuple[dict[str, int], list[str]]:
+def parse_cutoff_table(rows: list[list[str]],
+                       program: str | None = None) -> tuple[dict[str, int], list[str]]:
     """A lab's cutoff table (locus, MFI) -> ({key: cutoff}, problems).
 
     Accepts 'A', 'Cw', 'DR', 'DR51/52/53', 'DQ', 'DQA1', 'DP', 'Class II',
     'Default' and similar. A row that cannot be read is listed in `problems`,
     never dropped quietly: a missing locus would fall back to the default.
+
+    An optional PROGRAM column (header 'Program' or 'Organ') gives each
+    program its own cutoffs: a row for `program` overrides a 'Solid organ'
+    row (any program but HSCT), which overrides a row for all programs (blank
+    or 'All'). Rows for other programs are left out; with `program` None only
+    the rows for all programs are used.
     """
-    table: dict[str, int] = {}
+    header, col = _program_column(rows)
+    if col is None:
+        return _parse_cutoff_rows(list(enumerate(rows, start=1)))
+    levels: dict[int, list[tuple[int, list[str]]]] = {0: [], 1: [], 2: []}
     problems: list[str] = []
     for n, row in enumerate(rows, start=1):
+        if n <= header:
+            continue
+        cell = row[col].strip() if col < len(row) and row[col] else ""
+        rest = [c for i, c in enumerate(row) if i != col]
+        if not any(c and c.strip() for c in rest):
+            continue
+        key = program_key(cell)
+        if key is None:
+            problems.append(f"Row {n}: unknown program '{cell}'")
+            continue
+        if key == "":
+            levels[0].append((n, rest))
+        elif key == SOLID_ORGAN:
+            if program is not None and program != "hsct":
+                levels[1].append((n, rest))
+        elif key == program:
+            levels[2].append((n, rest))
+    table: dict[str, int] = {}
+    for level in (0, 1, 2):          # the more specific row wins
+        part, found = _parse_cutoff_rows(levels[level], header_ok=False)
+        table.update(part)
+        problems += found
+    return table, problems
+
+
+def cutoff_table_programs(rows: list[list[str]]) -> list[str]:
+    """The programs a cutoff table names in its Program column (in file order)."""
+    header, col = _program_column(rows)
+    if col is None:
+        return []
+    found: list[str] = []
+    for row in rows[header:]:
+        key = program_key(row[col]) if col < len(row) and row[col] else ""
+        if key and key not in found:
+            found.append(key)
+    return found
+
+
+def _program_column(rows: list[list[str]]) -> tuple[int, int | None]:
+    """(header row number, index of its Program column) or (0, None)."""
+    for n, row in enumerate(rows[:5], start=1):
+        cells = [(c or "").strip().upper() for c in row]
+        if not any(cells):
+            continue
+        for i, cell in enumerate(cells):
+            if cell in _PROGRAM_HEADERS:
+                return n, i
+        return 0, None               # the first filled row is not a header with one
+    return 0, None
+
+
+def _parse_cutoff_rows(numbered: list[tuple[int, list[str]]],
+                       header_ok: bool = True) -> tuple[dict[str, int], list[str]]:
+    table: dict[str, int] = {}
+    problems: list[str] = []
+    for n, row in numbered:
         cells = [c.strip() for c in row if c and c.strip()]
         if not cells:
             continue
@@ -1235,7 +1348,7 @@ def parse_cutoff_table(rows: list[list[str]]) -> tuple[dict[str, int], list[str]
         number = next((c for c in cells[1:]
                        if re.fullmatch(r"\d[\d,]*(\.\d+)?", c.replace(" ", ""))), None)
         if number is None:
-            if n == 1 or name in ("LOCUS", "GENE", "LOCI"):
+            if header_ok and (n == 1 or name in ("LOCUS", "GENE", "LOCI")):
                 continue                       # header row
             problems.append(f"Row {n}: no MFI value for '{cells[0]}'")
             continue
@@ -4321,9 +4434,207 @@ REFERENCES: dict[str, Reference] = {r.key: r for r in (
               "10.1002/adfm.202503197", "42730135", "Assay limits",
               "HLA on beads can be denatured and expose cryptic epitopes, giving false "
               "positive and false negative reactivity; native HLA in nanodiscs."),
+    Reference("weinstock2013", "Weinstock C, Schnaidt M. The complement-mediated prozone "
+              "effect in the Luminex single-antigen bead assay and its impact on HLA "
+              "antibody determination in patient sera. Int J Immunogenet. "
+              "2013;40(3):171-7.",
+              "10.1111/j.1744-313X.2012.01147.x", "22913810", "Assay limits",
+              "Complement (C1) displaces the detection antibody: strong sera read weak "
+              "or negative neat."),
+    Reference("kim2019", "Kim HS, Choi AR, Yang M, et al. EDTA treatment for overcoming "
+              "the prozone effect and for predicting C1q binding in HLA antibody testing. "
+              "Ann Lab Med. 2019;39(6):572-576.",
+              "10.3343/alm.2019.39.6.572", "31240886", "Assay limits",
+              "EDTA treatment removed the prozone effect more often than DTT or dilution."),
+    Reference("misra2023", "Misra MK, Weidner JG, Upchurch RL, et al. Spherotech-EDTA "
+              "combined serum treatment reduces background more effectively as compared "
+              "to One Lambda Adsorb Out and LIFECODES Serum Cleaner in Luminex-based "
+              "solid-phase immunoassays for HLA antibody detection. HLA. "
+              "2023;102(2):147-156.",
+              "10.1111/tan.15024", "36961354", "Controls and monitoring",
+              "High background: negative-control values of 500 or more, and serum "
+              "treatments that lower them."),
+    Reference("reed2013", "Reed EF, Rao P, Zhang Z, et al. Comprehensive assessment and "
+              "standardization of solid phase multiplex-bead arrays for the detection of "
+              "antibodies to HLA. Am J Transplant. 2013;13(7):1859-70.",
+              "10.1111/ajt.12287", "23763485", "Controls and monitoring",
+              "MFI varies with manufacturer, kit, bead and lot; about 25% variation "
+              "between laboratories using one SOP."),
+    Reference("bertrand2019", "Bertrand D, Farce F, Laurent C, et al. Comparison of two "
+              "Luminex single-antigen bead flow cytometry assays for detection of "
+              "donor-specific antibodies after renal transplantation. Transplantation. "
+              "2019;103(3):597-603.",
+              "10.1097/TP.0000000000002351", "29965954", "Controls and monitoring",
+              "One Lambda and Immucor assays correlate but differ; positivity criteria "
+              "are kit-specific."),
+    Reference("milhes2026", "Milhès J, Duclercq L, Blavy S, et al. Comparison of Labscan "
+              "200 and FlexMap 3D Luminex for anti-HLA antibodies monitoring. HLA. "
+              "2026;107(5):e70731.",
+              "10.1111/tan.70731", "42087070", "Controls and monitoring",
+              "Monitoring relies on MFI change, and MFI depends on the instrument and "
+              "kit supplier."),
+    Reference("guidicelli2013", "Guidicelli G, Anies G, Bachelet T, et al. The complement "
+              "interference phenomenon as a cause for sharp fluctuations of serum anti-HLA "
+              "antibody strength in kidney transplant patients. Transpl Immunol. "
+              "2013;29(1-4):17-21.",
+              "10.1016/j.trim.2013.09.005", "24056164", "Controls and monitoring",
+              "A drop of 75% or more in a strong antibody (MFI > 8000) between sera was "
+              "a prozone, not a true fall."),
+    Reference("ciurea2018", "Ciurea SO, Cao K, Fernandez-Vina M, et al. The European "
+              "Society for Blood and Marrow Transplantation (EBMT) consensus guidelines "
+              "for the detection and treatment of donor-specific anti-HLA antibodies "
+              "(DSA) in haploidentical hematopoietic cell transplantation. Bone Marrow "
+              "Transplant. 2018;53(5):521-534.",
+              "10.1038/s41409-017-0062-8", "29335625", "Transplant programs",
+              "HSCT: DSA are a barrier to engraftment (primary graft failure); testing, "
+              "monitoring and treatment before a haploidentical transplant."),
+    Reference("kobashigawa2018", "Kobashigawa J, Colvin M, Potena L, et al. The "
+              "management of antibodies in heart transplantation: an ISHLT consensus "
+              "document. J Heart Lung Transplant. 2018;37(5):537-547.",
+              "10.1016/j.healun.2018.01.1291", "29452978", "Transplant programs",
+              "Heart: sensitised candidates wait longer; de novo DSA after transplant "
+              "are associated with worse outcomes."),
+    Reference("levine2016", "Levine DJ, Glanville AR, Aboyoun C, et al. Antibody-mediated "
+              "rejection of the lung: a consensus report of the International Society "
+              "for Heart and Lung Transplantation. J Heart Lung Transplant. "
+              "2016;35(4):397-406.",
+              "10.1016/j.healun.2016.01.1223", "27044531", "Transplant programs",
+              "Lung: antibodies to donor HLA are a key criterion of pulmonary AMR."),
+    Reference("oleary2014", "O'Leary JG, Kaneku H, Demetris AJ, et al. Antibody-mediated "
+              "rejection as a contributor to previously unexplained early liver "
+              "allograft loss. Liver Transpl. 2014;20(2):218-27.",
+              "10.1002/lt.23788", "24382837", "Transplant programs",
+              "Liver: preformed DSA with high MFI that persisted on dilution was linked "
+              "to AMR and early graft loss."),
+    Reference("gotz2021", "Götz JK, Kiene H, Goldschmidt I, et al. Current evidence on "
+              "the clinical relevance of donor-specific antibodies in paediatric liver "
+              "transplantation. J Pediatr Gastroenterol Nutr. 2021;72(6):788-793.",
+              "10.1097/MPG.0000000000003127", "33908737", "Transplant programs",
+              "Liver: less susceptible to antibody damage than kidney; class II DSA, "
+              "mainly DQ, are the more frequent."),
 )}
 REFERENCE_TOPICS = ("Guidelines", "Epitopes and eplets", "False-positive reactivity",
-                    "Allele-level DSA", "Assay limits")
+                    "Allele-level DSA", "Assay limits", "Controls and monitoring",
+                    "Transplant programs")
+
+
+# What to check for each program, with the published basis. Each line is a
+# pointer for review, taken from the cited paper's own summary; the program's
+# SOP decides. Nothing here changes a call or a cutoff.
+@dataclass(frozen=True)
+class ProgramGuide:
+    program: str
+    focus: str                                      # one line under the title
+    vxm: tuple[tuple[str, tuple[str, ...]], ...]    # (what to check, reference keys)
+    screening: tuple[tuple[str, tuple[str, ...]], ...]
+
+    @property
+    def label(self) -> str:
+        return PROGRAMS[self.program]
+
+    @property
+    def transplant(self) -> str:
+        return program_transplant(self.program)
+
+    @property
+    def references(self) -> list[Reference]:
+        keys = dict.fromkeys(k for _, refs in self.vxm + self.screening for k in refs)
+        return [REFERENCES[k] for k in keys]
+
+
+_SOLID_VXM = (
+    ("Only host-versus-graft counts: a recipient antibody against a donor antigen "
+     "is a DSA. Antigen mismatches are scored A, B, DR (0-6) or with C and DQ.", ()),
+    ("A virtual crossmatch has technical and logistic limits; a positive or "
+     "borderline DSA is a lead for a cell-based crossmatch, not the last word.",
+     ("tambur2009", "tait2013")),
+    ("Preformed and de novo DSA are both barriers to long-term success; STAR gives "
+     "the definitions and a risk framework for memory and primary responses.",
+     ("star2017",)),
+)
+_SOLID_SCREEN = (
+    ("The final positive list (excluded beads left out) becomes the unacceptable "
+     "antigens; cPRA is calculated from them elsewhere (e.g. the OPTN calculator).",
+     ("tait2013",)),
+    ("Compare each serum with earlier ones: a new or rising antibody is the change "
+     "to report; MFI is comparable only on the same kit, lot and instrument.",
+     ("reed2013", "milhes2026")),
+)
+PROGRAM_GUIDES: dict[str, ProgramGuide] = {g.program: g for g in (
+    ProgramGuide(
+        "hsct", "Recipient antibodies against the donor's mismatched HLA: a cause "
+                "of graft failure. Match is graded at allele level, both directions.",
+        (("DSA against the donor's mismatched HLA are a barrier to engraftment and a "
+          "cause of primary graft failure; the EBMT consensus covers testing, "
+          "monitoring and treatment before a haploidentical transplant.",
+          ("ciurea2018",)),
+         ("DSA are more frequent in haploidentical transplants: multiparous women "
+          "sensitised to their children's HLA, and a larger mismatch.", ("ciurea2018",)),
+         ("Check every mismatched donor allele, DPB1, DQA1 and DPA1 included: they "
+          "are compared allele to allele here, since they have no serology.", ()),
+         ("Match grade (8/8, 10/10, 12/12) and the GvH / HvG direction per locus are "
+          "in ③ Results → Match grade; an HvG-only mismatch is where a DSA can bind.",
+          ())),
+        (("Screen before a mismatched or haploidentical donor is chosen: each final "
+          "positive is a possible DSA against any candidate donor carrying it.",
+          ("ciurea2018",)),
+         ("A strong antibody against a candidate donor's allele: confirm it before the "
+          "donor choice (dilution or EDTA for a prozone, a second assay).",
+          ("schnaidt2011", "kim2019")),
+         ("Enter the candidate donor's typing in the Bead review tab for the allele-level "
+          "DSA review.", ()))),
+    ProgramGuide(
+        "kidney", "Unacceptable antigens for listing, preformed DSA at offer, de novo "
+                  "DSA after transplant.",
+        _SOLID_VXM,
+        _SOLID_SCREEN + (
+            ("Likely false positives (denatured HLA) should not become unacceptable "
+             "antigens without review: they cost a sensitised patient offers.",
+             ("otten2013", "visentin2015")),)),
+    ProgramGuide(
+        "liver", "Fewer antibody-mediated losses than kidney, but strong preformed "
+                 "and class II (DQ) DSA matter.",
+        _SOLID_VXM + (
+            ("Preformed DSA with high MFI that stayed high on dilution was linked to "
+             "antibody-mediated rejection and early graft loss: titrate a strong DSA.",
+             ("oleary2014",)),
+            ("The liver is less susceptible to antibody damage than the kidney; class "
+             "II DSA, mainly DQ, are the more frequent (paediatric series).",
+             ("gotz2021",))),
+        _SOLID_SCREEN + (
+            ("Look at DQ and DR first in a liver patient's serum.", ("gotz2021",)),)),
+    ProgramGuide(
+        "heart", "Sensitised candidates wait longer; de novo DSA after transplant are "
+                 "associated with worse outcomes.",
+        _SOLID_VXM + (
+            ("Sensitised candidates wait longer for a compatible heart, and "
+             "sensitisation is rising with mechanical circulatory support.",
+             ("kobashigawa2018",)),
+            ("Antibodies to cryptic (denatured) HLA can make a virtual crossmatch "
+             "falsely positive: see the false-positive review before calling a DSA.",
+             ("oaks2014",))),
+        _SOLID_SCREEN + (
+            ("Report de novo DSA after transplant: they are associated with worse "
+             "outcomes.", ("kobashigawa2018",)),)),
+    ProgramGuide(
+        "lung", "Antibodies to donor HLA are a key criterion of pulmonary "
+                "antibody-mediated rejection.",
+        _SOLID_VXM + (
+            ("Pulmonary AMR is diagnosed from antibodies to donor HLA plus lung "
+             "histology, with or without C4d: report each DSA with locus and MFI.",
+             ("levine2016",)),),
+        _SOLID_SCREEN + (
+            ("After transplant, a donor-specific positive here is one of the AMR "
+             "criteria; name it against the donor typing.", ("levine2016",)),)),
+    ProgramGuide("pancreas", "Solid organ: host-versus-graft DSA. No pancreas-specific "
+                             "consensus is cited here; follow the program's SOP.",
+                 _SOLID_VXM, _SOLID_SCREEN),
+    ProgramGuide("intestine", "Solid organ: host-versus-graft DSA. No intestine-specific "
+                              "consensus is cited here; follow the program's SOP.",
+                 _SOLID_VXM, _SOLID_SCREEN),
+    ProgramGuide("other", "Solid organ: host-versus-graft DSA; follow the program's SOP.",
+                 _SOLID_VXM, _SOLID_SCREEN),
+)}
 # Always listed in a screening report, whatever the findings.
 CORE_REFERENCES = ("tait2013", "star2017", "star2019", "schnaidt2011")
 
@@ -4361,6 +4672,11 @@ class ScreeningSample:
     number: int                                   # file order, 1-based
     key: str = field(repr=False)                  # NEVER shown: see PRIVACY above
     panel: AntibodyImport = field(default_factory=AntibodyImport)
+    # From a Luminex raw run (section 4e); empty for a vendor/LIS export.
+    well: str = ""                                # plate position, not an identifier
+    checks: list["ControlCheck"] = field(default_factory=list)
+    qc_excluded: list[str] = field(default_factory=list)   # "label (reason)"
+    controls: dict[str, tuple[float, float | None]] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -4383,6 +4699,9 @@ class ScreeningSample:
 class ScreeningImport:
     samples: list[ScreeningSample] = field(default_factory=list)
     by_sample_column: bool = False      # False: the whole file is one sample
+    source: str = "export"              # "export" (vendor/LIS) | "xponent" (raw run)
+    value_kind: str = "mfi"             # see VALUE_LABELS
+    run_checks: list["ControlCheck"] = field(default_factory=list)
 
 
 def _sample_column(rows: list[list[str]]) -> tuple[int, int] | None:
@@ -4460,6 +4779,15 @@ class BeadReview:
     pattern: str = ""             # self-allele | self-serology | self-eplets |
                                   # single-bead | unexplained | shared-eplet
     borderline: str = ""          # BORDERLINE_POSITIVE when just above its cutoff
+    raw: float | None = None      # raw run only: the sample's raw MFI on this bead
+    nc_serum: float | None = None # ... and the negative control serum's
+
+    @property
+    def over_nc(self) -> float | None:
+        """Sample raw MFI as a multiple of the NC serum's on the same bead."""
+        if self.raw is None or not self.nc_serum:
+            return None
+        return self.raw / max(self.nc_serum, 1.0)
 
 
 @dataclass
@@ -4487,6 +4815,13 @@ class ScreeningReview:
     # Beads just under their cutoff: (label, MFI, cutoff). Not positive, listed.
     near: list[tuple[str, int, int]] = field(default_factory=list)
     near_dsa: list[str] = field(default_factory=list)
+    # Section 4e: run controls, the reviewer's decisions, change from earlier sera.
+    well: str = ""
+    value_kind: str = "mfi"
+    checks: list["ControlCheck"] = field(default_factory=list)
+    qc_excluded: list[str] = field(default_factory=list)
+    decisions: dict[str, str] = field(default_factory=dict)     # bead label -> decision
+    history: "HistoryComparison | None" = None
 
     @property
     def cutoffs(self) -> MfiCutoffs:
@@ -4495,9 +4830,34 @@ class ScreeningReview:
     def count(self, verdict: str) -> int:
         return sum(b.verdict == verdict for b in self.beads)
 
+    def decision(self, label: str) -> str:
+        """The reviewer's call on a positive bead; positive until they say otherwise."""
+        return self.decisions.get(label, DECISION_POSITIVE)
+
+    @property
+    def final_beads(self) -> list[BeadReview]:
+        """The positive list as signed out: every positive bead not excluded."""
+        return [b for b in self.beads if self.decision(b.label) != DECISION_EXCLUDED]
+
+    @property
+    def excluded_beads(self) -> list[BeadReview]:
+        return [b for b in self.beads if self.decision(b.label) == DECISION_EXCLUDED]
+
+    @property
+    def unresolved_beads(self) -> list[BeadReview]:
+        return [b for b in self.beads if self.decision(b.label) == DECISION_UNRESOLVED]
+
+    @property
+    def checks_to_review(self) -> list["ControlCheck"]:
+        return [c for c in self.checks if c.status == CONTROL_REVIEW]
+
     @property
     def cited(self) -> list[str]:
         keys = [k for item in self.beads + self.dsa for k in item.refs]
+        keys += [k for c in self.checks for k in c.refs]
+        if self.history is not None:
+            keys += [k for _, refs in self.history.warnings for k in refs]
+        keys += [k for _, refs in screening_comments(self) for k in refs]
         return list(dict.fromkeys(list(CORE_REFERENCES) + keys))
 
 
@@ -4525,8 +4885,14 @@ def review_screening(sample: ScreeningSample,
                      recipient_alleles: list[str] | None = None,
                      donor_alleles: list[str] | None = None,
                      eplet_table: dict[str, frozenset[str]] | None = None,
-                     eplet_source: str = "") -> ScreeningReview:
-    """False-positive review of one sample's positive beads, and its DSA."""
+                     eplet_source: str = "",
+                     decisions: dict[str, str] | None = None,
+                     value_kind: str = "mfi") -> ScreeningReview:
+    """False-positive review of one sample's positive beads, and its DSA.
+
+    `decisions` holds the reviewer's call per positive bead label (see
+    DECISIONS); a bead without one stays positive.
+    """
     recipient = [normalize_allele(a) for a in recipient_alleles or [] if a.strip()]
     molecular_self = [a for a in recipient if "*" in a]
     self_antigens = {allele_to_serology(a).antigen for a in recipient} - {None}
@@ -4548,7 +4914,10 @@ def review_screening(sample: ScreeningSample,
                 self_eplets |= eplets
 
     review = ScreeningReview(sample.name, mfi_cutoff, [], recipient_typed=bool(recipient),
-                             donor_typed=bool(donor), eplet_source=eplet_source)
+                             donor_typed=bool(donor), eplet_source=eplet_source,
+                             well=sample.well, value_kind=value_kind,
+                             checks=list(sample.checks), qc_excluded=list(sample.qc_excluded),
+                             decisions=dict(decisions or {}))
     for item in sample.positives(mfi_cutoff):
         bead = by_label.get(item.label)
         alleles = _bead_alleles(item)
@@ -4623,9 +4992,11 @@ def review_screening(sample: ScreeningSample,
                            "assigned.")
         elif analysis is None and verdict == FP_NOT_ASSESSED:
             reasons.append("No eplet table loaded: only the self-allele check was made.")
+        raw, nc_serum = sample.controls.get(item.label, (None, None))
         review.beads.append(BeadReview(item.label, item.specificity, item.mfi, klass,
                                        verdict, reasons, list(dict.fromkeys(refs)), pattern,
-                                       review.cutoffs.zone(item.specificity, item.mfi)))
+                                       review.cutoffs.zone(item.specificity, item.mfi),
+                                       raw, nc_serum))
     review.near = [(a.label, a.mfi, cut) for a, cut in sample.near_cutoff(mfi_cutoff)]
 
     review.beads.sort(key=lambda b: (_VERDICT_ORDER.index(b.verdict), -b.mfi))
@@ -4792,6 +5163,553 @@ def _review_dsa(review: ScreeningReview, sample: ScreeningSample, donor: list[st
     review.dsa.sort(key=lambda d: (_DSA_ORDER.index(d.verdict), -d.mfi))
 
 
+# ---------------------------------------------------------------------------
+# 4e. Screening runs: controls, the final positive list, earlier sera
+# ---------------------------------------------------------------------------
+#
+# The screening workspace has one job: the most accurate positive antibody
+# list for each serum, from a One Lambda or Immucor single antigen bead run.
+#
+#   CONTROLS   An xPONENT raw run carries its own controls: the NC and PC
+#              beads in every well, and a negative (and often a positive)
+#              control SERUM well. Each sample is checked against them before
+#              any bead is called (`screening_run`). The limits are the
+#              laboratory's (SOP, lot IFU); the defaults are placeholders.
+#   REVIEW     Every positive bead gets the false-positive review above, then
+#              the REVIEWER decides: positive, unresolved or excluded. Nothing
+#              leaves the positive list without that decision, and an excluded
+#              bead stays listed in the report with its reason.
+#   HISTORY    A sample's result can be saved as a RECORD file (CSV, no
+#              identifiers: the lab files it with the patient's chart) and
+#              loaded again next time, so each bead is compared with the
+#              earlier sera: new, gone, rising, falling (`compare_history`).
+#
+# The vendor exports a value per bead; which value (raw, BC, NBG) and which
+# cutoff a lab reports is its SOP, and MFI is not comparable between vendors,
+# kits, lots or instruments (see REFERENCES), so each record carries them.
+
+KIT_VENDORS = ("One Lambda LABScreen Single Antigen",
+               "Immucor (Werfen) LIFECODES Single Antigen", "Other")
+
+VALUE_LABELS = {
+    "nbg": "NBG: BC minus the negative control serum's BC on the same bead",
+    "bc": "BC: raw MFI minus the sample's own NC bead",
+    "raw": "Raw MFI",
+    "mfi": "MFI as exported by the vendor software or LIS",
+}
+
+CONTROL_PASS = "pass"
+CONTROL_REVIEW = "review"
+CONTROL_NOT_CHECKED = "not checked"
+
+DECISION_POSITIVE = "positive"
+DECISION_UNRESOLVED = "unresolved"
+DECISION_EXCLUDED = "excluded"
+DECISIONS = (DECISION_POSITIVE, DECISION_UNRESOLVED, DECISION_EXCLUDED)
+
+# Misra 2023 took a negative-control value of 500 or more as high background.
+DEFAULT_NC_BEAD_MAX = 500
+# Placeholder: the lot IFU gives the positive-control acceptance value.
+DEFAULT_PC_BEAD_MIN = 1000
+# MFI varied about 25% between laboratories on one SOP (Reed 2013). A lab
+# should set this from its own reproducibility data.
+DEFAULT_CHANGE_PCT = 25
+# Guidicelli 2013: a fall of >= 75% in an antibody above 8000 was a prozone.
+PROZONE_STRONG_MFI = 8000
+PROZONE_DROP = 0.75
+
+
+@dataclass
+class ControlLimits:
+    """The laboratory's acceptance limits for a run; None = not checked."""
+    min_count: int = MIN_BEAD_COUNT
+    nc_bead_max: int | None = DEFAULT_NC_BEAD_MAX
+    pc_bead_min: int | None = DEFAULT_PC_BEAD_MIN
+    nc_serum_max: int | None = None      # NC serum on an antigen bead (raw)
+
+
+@dataclass
+class ControlCheck:
+    item: str                 # "NC bead", "PC bead", "Bead count", ...
+    value: str
+    limit: str
+    status: str               # CONTROL_PASS | CONTROL_REVIEW | CONTROL_NOT_CHECKED
+    note: str = ""
+    refs: list[str] = field(default_factory=list)
+
+
+def _control_value(well: Well, beads: set[int], pick) -> float | None:
+    values = [well.values[b] for b in beads if b in well.values]
+    return pick(values) if values else None
+
+
+def _bead_item(specificity: str, value: int, row: int) -> ImportedAntibody:
+    """A lot-file name as the vendor reports it: 'A1 (A*01:01)' for an allele
+    with a serologic antigen, the allele itself otherwise (DPB1, DQA1, dimers)."""
+    name = re.sub(r"^HLA-", "", specificity.strip(), flags=re.IGNORECASE)
+    if "*" in name and heterodimer(name) is None and ALLELE_RE.fullmatch(name):
+        allele = two_field(normalize_allele(name))
+        call = allele_to_serology(allele)
+        if call.antigen and _gene_class(allele) and \
+                allele.split("*")[0] not in ALLELE_LEVEL_GENES:
+            return ImportedAntibody(call.antigen, value, row, molecular=allele)
+        return ImportedAntibody(allele, value, row)
+    return ImportedAntibody(name, value, row)
+
+
+def _is_control_name(name: str, names: tuple[str, ...]) -> bool:
+    lowered = name.strip().lower()
+    return any(lowered == n or lowered.startswith(n + " ") or lowered.startswith(n + "-")
+               or lowered.startswith(n + "_") for n in names)
+
+
+def guess_control_wells(run: LuminexRun) -> tuple[str | None, str | None]:
+    """(negative, positive) control serum wells, by the names labs give them
+    ("NC", "Negative Control", "NS", "PC", ...). Only a guess the user confirms."""
+    negative = positive = None
+    for well in run.wells:
+        if negative is None and _is_control_name(
+                well.sample, NEGATIVE_CONTROL_NAMES + ("ns", "neg", "nhs", "ncs")):
+            negative = well.location
+        elif positive is None and _is_control_name(
+                well.sample, POSITIVE_CONTROL_NAMES + ("ps", "pos", "pcs")):
+            positive = well.location
+    return negative, positive
+
+
+def screening_run(run: LuminexRun, bead_map: BeadMap, *,
+                  negative_serum: str | None = None,
+                  positive_serum: str | None = None,
+                  value: str = "nbg",
+                  limits: ControlLimits | None = None,
+                  cutoff: "int | MfiCutoffs" = DEFAULT_MFI_CUTOFF) -> ScreeningImport:
+    """A raw xPONENT run -> one screening sample per well, controls checked.
+
+    Control serum wells are not samples. Each sample keeps its full panel
+    (negatives included) in the chosen value; a bead that fails QC (too few
+    events, not in the lot file, no value) is left out of the panel and
+    listed in `qc_excluded` with the reason, never dropped silently.
+    """
+    limits = limits or ControlLimits()
+    cutoffs = as_cutoffs(cutoff)
+    if value == "nbg" and not negative_serum:
+        raise ValueError("NBG needs the negative control serum well; choose it, "
+                         "or use BC or raw MFI.")
+    nc_well = run.well(negative_serum) if negative_serum else None
+    pc_well = run.well(positive_serum) if positive_serum else None
+    if negative_serum and nc_well is None:
+        raise ValueError(f"No well {negative_serum!r} in the run.")
+    if positive_serum and pc_well is None:
+        raise ValueError(f"No well {positive_serum!r} in the run.")
+
+    result = ScreeningImport(by_sample_column=True, source="xponent", value_kind=value)
+    checks = result.run_checks
+    if not bead_map.negative_control:
+        checks.append(ControlCheck("Lot file", "no NC bead", "NC bead named in the lot "
+                                   "file", CONTROL_REVIEW, "BC and NBG need the NC bead."))
+    unmapped = sorted({b for w in run.wells for b in w.values}
+                      - set(bead_map.specificities) - bead_map.negative_control
+                      - bead_map.positive_control)
+    checks.append(ControlCheck(
+        "Lot file", f"{len(unmapped)} region(s) not in it" if unmapped else "all regions",
+        "every region in the lot file", CONTROL_REVIEW if unmapped else CONTROL_PASS,
+        ("Check that the lot file matches the kit lot. Regions: "
+         + _few(map(str, unmapped))) if unmapped else ""))
+
+    nc_serum_raw: dict[int, float] = dict(nc_well.values) if nc_well else {}
+    if nc_well is None:
+        checks.append(ControlCheck("Negative control serum", "none chosen", "one well",
+                                   CONTROL_NOT_CHECKED, "Without it NBG cannot be "
+                                   "computed and beads cannot be compared with it."))
+    else:
+        antigen = {b: v for b, v in nc_well.values.items()
+                   if bead_map.role(b) == "antigen" and b in bead_map.specificities}
+        top = max(antigen.values()) if antigen else None
+        high = ([bead_map.specificities[b] for b, v in antigen.items()
+                 if v > limits.nc_serum_max] if limits.nc_serum_max is not None else [])
+        checks.append(ControlCheck(
+            f"Negative control serum ({nc_well.location})",
+            f"highest antigen bead {top:.0f}" if top is not None else "no antigen beads",
+            f"<= {limits.nc_serum_max} on every antigen bead"
+            if limits.nc_serum_max is not None else "not set",
+            (CONTROL_REVIEW if high else CONTROL_PASS)
+            if limits.nc_serum_max is not None else CONTROL_NOT_CHECKED,
+            ("Reactive beads: " + _few(high)) if high else ""))
+    if pc_well is not None:
+        pc_beads = normalize_well(run, pc_well.location, bead_map,
+                                  negative_serum=nc_well.location if nc_well else None,
+                                  min_count=limits.min_count)
+        positive = [b for b in pc_beads if b.role == "antigen" and b.specificity
+                    and b.value(value) is not None
+                    and cutoffs.positive(b.specificity, b.value(value))]
+        tested = [b for b in pc_beads if b.role == "antigen" and b.specificity]
+        checks.append(ControlCheck(
+            f"Positive control serum ({pc_well.location})",
+            f"{len(positive)} of {len(tested)} antigen beads positive",
+            "reactive as expected for the control lot",
+            CONTROL_REVIEW if not positive else CONTROL_PASS,
+            "" if positive else "No positive bead: the run may have failed."))
+
+    controls = {w for w in (negative_serum, positive_serum) if w}
+    number = 0
+    for well in run.wells:
+        if well.location in controls or well.sample in controls:
+            continue
+        number += 1
+        sample = ScreeningSample(number, well.sample, AntibodyImport(method="raw"),
+                                 well=well.location)
+        beads = normalize_well(run, well.location, bead_map,
+                               negative_serum=nc_well.location if nc_well else None,
+                               min_count=limits.min_count)
+        nc_bead = _control_value(well, bead_map.negative_control, min)
+        pc_bead = _control_value(well, bead_map.positive_control, max)
+        if nc_bead is None:
+            sample.checks.append(ControlCheck("NC bead", "—", "in the lot file",
+                                              CONTROL_REVIEW, "No NC bead value."))
+        elif limits.nc_bead_max is None:
+            sample.checks.append(ControlCheck("NC bead", f"{nc_bead:.0f}", "not set",
+                                              CONTROL_NOT_CHECKED))
+        else:
+            high = nc_bead > limits.nc_bead_max
+            sample.checks.append(ControlCheck(
+                "NC bead", f"{nc_bead:.0f}", f"<= {limits.nc_bead_max}",
+                CONTROL_REVIEW if high else CONTROL_PASS,
+                "High background: non-specific binding can raise every bead. Consider "
+                "serum treatment (e.g. EDTA, adsorption) and a retest." if high else "",
+                ["misra2023"] if high else []))
+        if pc_bead is None:
+            sample.checks.append(ControlCheck("PC bead", "—", "in the lot file",
+                                              CONTROL_NOT_CHECKED))
+        elif limits.pc_bead_min is None:
+            sample.checks.append(ControlCheck("PC bead", f"{pc_bead:.0f}", "not set",
+                                              CONTROL_NOT_CHECKED))
+        else:
+            low = pc_bead < limits.pc_bead_min
+            sample.checks.append(ControlCheck(
+                "PC bead", f"{pc_bead:.0f}", f">= {limits.pc_bead_min}",
+                CONTROL_REVIEW if low else CONTROL_PASS,
+                "Low IgG signal: a failed well or interference such as the complement "
+                "prozone effect; strong antibodies may read weak or negative. Consider "
+                "EDTA treatment or dilution." if low else "",
+                ["weinstock2013", "schnaidt2011", "kim2019"] if low else []))
+        if nc_bead is not None and pc_bead is not None and nc_bead > 0:
+            sample.checks.append(ControlCheck("PC / NC ratio", f"{pc_bead / nc_bead:.1f}",
+                                              "per lot IFU", CONTROL_NOT_CHECKED))
+        weak = [b for b in beads if any("low bead count" in f for f in b.flags)]
+        sample.checks.append(ControlCheck(
+            "Bead count", f"{len(weak)} region(s) low" if weak else "all regions",
+            f">= {limits.min_count} events", CONTROL_REVIEW if weak else CONTROL_PASS,
+            ("Left out of the calls: " + _few(str(b.specificity or b.bead_id) for b in weak))
+            if weak else ""))
+
+        for bead in beads:
+            if bead.role != "antigen":
+                continue
+            name = bead.specificity or f"region {bead.bead_id}"
+            number_value = bead.value(value)
+            if bead.flags or not bead.specificity or number_value is None:
+                reason = "; ".join(bead.flags) or f"no {value.upper()} value"
+                sample.qc_excluded.append(f"{name} ({reason})")
+                continue
+            item = _bead_item(bead.specificity, int(round(number_value)), bead.bead_id)
+            sample.panel.antibodies.append(item)
+            sample.controls[item.label] = (bead.raw, nc_serum_raw.get(bead.bead_id))
+        result.samples.append(sample)
+    return result
+
+
+def screening_comments(review: ScreeningReview) -> list[tuple[str, list[str]]]:
+    """The report's interpretive comments, each with its reference keys.
+
+    Standard sentences built from the findings, so every report words the
+    same finding the same way. The reviewer's own comments come after them.
+    """
+    out: list[tuple[str, list[str]]] = []
+    to_review = review.checks_to_review
+    if review.checks:
+        out.append(("Controls: " + ("; ".join(f"{c.item} {c.value} ({c.limit})"
+                                              for c in to_review) + " to review."
+                                    if to_review else "all checked controls within limits."),
+                    [k for c in to_review for k in c.refs]))
+    final, excluded = review.final_beads, review.excluded_beads
+    out.append((f"{len(review.beads)} bead(s) at or above the cutoff; {len(final)} kept "
+                f"in the final positive list"
+                + (f" ({len(review.unresolved_beads)} unresolved)"
+                   if review.unresolved_beads else "")
+                + (f", {len(excluded)} excluded by the reviewer: "
+                   + _few(b.label for b in excluded) if excluded else "") + ".", []))
+    flagged = [b for b in final if b.verdict in (FP_LIKELY, FP_POSSIBLE)]
+    if flagged:
+        out.append((f"{len(flagged)} bead(s) in the positive list show a pattern typical "
+                    "of reactivity to denatured or cryptic HLA (" + _few(b.label for b in flagged)
+                    + "). Confirmation with acid-treated beads or iBeads, a second vendor's "
+                    "kit or adsorption is advised before they are excluded.",
+                    ["mccaughan2019", "oaks2014", "bertrand2019"]))
+    borderline = [b for b in final if b.borderline]
+    if borderline:
+        out.append(("Borderline positive (within the zone above the cutoff): "
+                    + _few(b.label for b in borderline)
+                    + ". MFI is not antibody strength; a retest or titration may help.",
+                    ["tambur2015"]))
+    if review.near:
+        out.append(("Just under the cutoff, not called positive: "
+                    + _few(f"{label} {mfi}" for label, mfi, _ in review.near) + ".", []))
+    history = review.history
+    if history is not None and history.records:
+        parts = []
+        for status in (TREND_NEW, TREND_GONE, TREND_UP, TREND_DOWN):
+            beads = [t.label for t in history.trends if t.status == status]
+            if beads:
+                parts.append(f"{status}: {_few(beads)}")
+        out.append((f"Compared with {history.describe_previous()}: "
+                    + ("; ".join(parts) if parts else "no change beyond "
+                       f"±{history.change_pct:g}%") + ".", ["reed2013"]))
+        for text, refs in history.warnings:
+            out.append((text, refs))
+    groups = final_antigens(review)
+    listed = [f"{k}: {', '.join(v)}" for k, v in groups.items() if v]
+    if listed:
+        out.append(("Positive specificities (antigen level): " + "; ".join(listed)
+                    + ". Listing them as unacceptable antigens is a clinical decision "
+                      "under the program's policy.", ["tait2013"]))
+    return out
+
+
+def final_antigens(review: ScreeningReview) -> dict[str, list[str]]:
+    """The final positive list at antigen level, by class, strongest first.
+
+    Alleles become their serologic antigen; DQA1/DPA1/DPB1 stay alleles
+    (they have no serology). Anything with no equivalent goes to "Other".
+    """
+    strongest: dict[str, tuple[str, int]] = {}
+    for bead in review.final_beads:
+        targets, failed = antibody_targets(bead.specificity)
+        for name in targets or ([bead.specificity] if failed else []):
+            klass = _gene_class(name) if "*" in name else antibody_class(name)
+            group = {"I": "Class I", "II": "Class II"}.get(klass, klass or "Other")
+            if name not in strongest or bead.mfi > strongest[name][1]:
+                strongest[name] = (group, bead.mfi)
+    groups: dict[str, list[str]] = {"Class I": [], "Class II": [], "Other": []}
+    for name, (group, _) in sorted(strongest.items(), key=lambda kv: -kv[1][1]):
+        groups.setdefault(group if group in groups else "Other", []).append(vendor_name(name))
+    return groups
+
+
+# --- records of earlier sera ---------------------------------------------------
+
+RECORD_MAGIC = "#Open HLA vXM screening record"
+RECORD_COLUMNS = ("Bead", "Specificity", "Allele", "Value", "Call", "Decision")
+
+TREND_NEW = "new positive"
+TREND_GONE = "no longer positive"
+TREND_UP = "rising"
+TREND_DOWN = "falling"
+TREND_STABLE = "stable"
+TREND_NEGATIVE = "negative"
+TREND_NOT_BEFORE = "not tested before"
+TREND_NOT_NOW = "not in this serum"
+_TREND_ORDER = (TREND_NEW, TREND_UP, TREND_DOWN, TREND_GONE, TREND_STABLE,
+                TREND_NOT_BEFORE, TREND_NOT_NOW, TREND_NEGATIVE)
+
+
+@dataclass
+class RecordBead:
+    label: str
+    specificity: str
+    allele: str
+    value: int
+    call: str              # "positive" | "negative"
+    decision: str          # DECISIONS, or "" for a negative bead
+
+    @property
+    def final(self) -> bool:
+        return self.call == "positive" and self.decision != DECISION_EXCLUDED
+
+
+@dataclass
+class ScreeningRecord:
+    name: str                                       # the file name, as uploaded
+    settings: dict[str, str] = field(default_factory=dict)
+    beads: dict[str, RecordBead] = field(default_factory=dict)   # match key -> bead
+
+    @property
+    def test_date(self) -> str:
+        return self.settings.get("Test date", "")
+
+    @property
+    def label(self) -> str:
+        return self.test_date or self.name
+
+
+def _match_key(specificity: str, allele: str) -> str:
+    """Beads are matched across sera by allele when known, else by name."""
+    return (two_field(normalize_allele(allele)) if allele else
+            normalize_specificity(specificity)).upper()
+
+
+def screening_record_csv(review: ScreeningReview, sample: ScreeningSample, *,
+                         settings: list[tuple[str, str]]) -> str:
+    """One serum's full panel and calls as a record file (CSV), for the next time.
+
+    No sample name or patient identifier is written: the laboratory files the
+    record with the patient's chart, where it belongs.
+    """
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow([RECORD_MAGIC, "1"])
+    for key, value in settings:
+        writer.writerow([f"#{key}", value])
+    writer.writerow(list(RECORD_COLUMNS))
+    positive = {b.label for b in review.beads}
+    for item in sorted(sample.panel.antibodies, key=lambda a: -a.mfi):
+        allele = item.molecular or (item.specificity if "*" in item.specificity else "")
+        call = "positive" if item.label in positive else "negative"
+        writer.writerow([item.label, item.specificity, allele, item.mfi, call,
+                         review.decision(item.label) if call == "positive" else ""])
+    return buffer.getvalue()
+
+
+def parse_screening_record(text: str, name: str = "") -> ScreeningRecord:
+    """Read a record file written by `screening_record_csv`."""
+    rows = list(csv.reader(io.StringIO(text.lstrip("﻿"))))
+    if not rows or not rows[0] or rows[0][0].strip() != RECORD_MAGIC:
+        raise ValueError(f"{name or 'This file'} is not a screening record saved by "
+                         "this program.")
+    record = ScreeningRecord(name)
+    header = None
+    for row in rows[1:]:
+        cells = [c.strip() for c in row]
+        if not any(cells):
+            continue
+        if cells[0].startswith("#"):
+            record.settings[cells[0][1:].strip()] = cells[1] if len(cells) > 1 else ""
+            continue
+        if header is None:
+            header = [c.lower() for c in cells]
+            continue
+        values = dict(zip(header, cells))
+        number = parse_mfi(values.get("value", ""))
+        if number is None:
+            continue
+        bead = RecordBead(values.get("bead", ""), values.get("specificity", ""),
+                          values.get("allele", ""), number,
+                          values.get("call", "negative").lower(),
+                          values.get("decision", "").lower())
+        record.beads[_match_key(bead.specificity, bead.allele)] = bead
+    if not record.beads:
+        raise ValueError(f"{name or 'This record'} holds no beads.")
+    return record
+
+
+@dataclass
+class BeadTrend:
+    label: str
+    history: list[int | None]          # one per earlier record, oldest first
+    current: int | None
+    was_positive: bool | None          # in the most recent earlier record
+    is_positive: bool
+    change: int | None                 # current - most recent earlier value
+    pct: float | None
+    status: str
+
+
+@dataclass
+class HistoryComparison:
+    records: list[ScreeningRecord]     # oldest first
+    trends: list[BeadTrend]
+    change_pct: float
+    warnings: list[tuple[str, list[str]]] = field(default_factory=list)
+
+    def count(self, status: str) -> int:
+        return sum(t.status == status for t in self.trends)
+
+    def describe_previous(self) -> str:
+        labels = [r.label for r in self.records]
+        return ("the earlier serum " + labels[-1] if len(labels) == 1 else
+                f"{len(labels)} earlier sera (most recent {labels[-1]})")
+
+    @property
+    def changed(self) -> list[BeadTrend]:
+        return [t for t in self.trends if t.status not in (TREND_NEGATIVE, TREND_STABLE)]
+
+
+def compare_history(review: ScreeningReview, sample: ScreeningSample,
+                    records: list[ScreeningRecord], *,
+                    current: dict[str, str] | None = None,
+                    change_pct: float = DEFAULT_CHANGE_PCT) -> HistoryComparison:
+    """Each bead of this serum against the same bead in earlier sera.
+
+    A change counts only when it is at least `change_pct` percent of the
+    earlier value, and only for a bead positive now or before: low negative
+    beads move a lot in percent and mean nothing. `current` holds this
+    serum's settings (Kit, Lot, Value) so a mismatch with a record is
+    warned about: MFI does not compare across vendors, kits, lots or values.
+    """
+    current = current or {}
+    records = sorted(records, key=lambda r: (r.test_date or "~", r.name))
+    result = HistoryComparison(records, [], change_pct)
+    final = {b.label for b in review.final_beads}
+    now: dict[str, ImportedAntibody] = {}
+    for item in sample.panel.antibodies:
+        allele = item.molecular or (item.specificity if "*" in item.specificity else "")
+        now[_match_key(item.specificity, allele)] = item
+    keys = list(now) + [k for r in records for k in r.beads if k not in now]
+    for key in dict.fromkeys(keys):
+        item = now.get(key)
+        history = [r.beads[key].value if key in r.beads else None for r in records]
+        last = next((r.beads[key] for r in reversed(records) if key in r.beads), None)
+        is_positive = item is not None and item.label in final
+        was_positive = last.final if last is not None else None
+        label = item.label if item else (last.label if last else key)
+        change = pct = None
+        if item is not None and last is not None:
+            change = item.mfi - last.value
+            pct = 100.0 * change / max(last.value, 1)
+        if item is None:
+            status = TREND_NOT_NOW
+        elif last is None:
+            status = TREND_NEW if is_positive else TREND_NOT_BEFORE
+        elif is_positive and not was_positive:
+            status = TREND_NEW
+        elif was_positive and not is_positive:
+            status = TREND_GONE
+        elif not is_positive:
+            status = TREND_NEGATIVE
+        elif pct is not None and pct >= change_pct:
+            status = TREND_UP
+        elif pct is not None and pct <= -change_pct:
+            status = TREND_DOWN
+        else:
+            status = TREND_STABLE
+        result.trends.append(BeadTrend(label, history, item.mfi if item else None,
+                                       was_positive, is_positive, change, pct, status))
+        if (last is not None and item is not None and last.value > PROZONE_STRONG_MFI
+                and item.mfi <= last.value * (1 - PROZONE_DROP)):
+            result.warnings.append((
+                f"{label} fell from {last.value} to {item.mfi} (>= "
+                f"{PROZONE_DROP:.0%} from above {PROZONE_STRONG_MFI}). A sharp fall of a "
+                "strong antibody can be a complement (prozone) effect rather than a true "
+                "fall: retest after EDTA treatment or dilution before relying on it.",
+                ["guidicelli2013", "weinstock2013", "kim2019"]))
+    result.trends.sort(key=lambda t: (_TREND_ORDER.index(t.status), -(t.current or 0)))
+
+    for setting, refs in (("Kit", ["bertrand2019", "reed2013"]),
+                          ("Lot", ["reed2013"]), ("Value", ["reed2013"]),
+                          ("Instrument", ["milhes2026"])):
+        mine = current.get(setting, "").strip()
+        differ = sorted({r.label for r in records
+                         if r.settings.get(setting, "").strip()
+                         and mine and r.settings.get(setting, "").strip() != mine})
+        if differ:
+            result.warnings.append((
+                f"{setting} differs from {_few(differ, 3)} "
+                f"({', '.join(sorted({r.settings.get(setting, '') for r in records if r.label in differ}))}"
+                f" vs {mine}): MFI is not directly comparable across "
+                f"{ {'Kit': 'vendors and kits', 'Lot': 'kit lots', 'Value': 'value types', 'Instrument': 'instruments'}[setting]}.",
+                refs))
+    return result
+
+
 @dataclass
 class ScreeningReport:
     generated: str
@@ -4799,26 +5717,44 @@ class ScreeningReport:
     reviews: list[ScreeningReview]
     comments: str = ""
     disclaimer: str = SCREENING_DISCLAIMER
+    run_checks: list[ControlCheck] = field(default_factory=list)
+    program: str = ""              # a PROGRAMS key: adds "Program checks"
+
+    @property
+    def guide(self) -> "ProgramGuide | None":
+        return PROGRAM_GUIDES.get(self.program)
 
     @property
     def references(self) -> list[Reference]:
-        keys = dict.fromkeys(k for r in self.reviews for k in r.cited)
+        keys = list(dict.fromkeys(k for r in self.reviews for k in r.cited))
+        keys += [k for c in self.run_checks for k in c.refs if k not in keys]
+        if self.guide:
+            keys += [k for _, refs in self.guide.screening for k in refs if k not in keys]
         return [REFERENCES[k] for k in keys]
 
 
 def build_screening_report(reviews: list[ScreeningReview], *,
                            settings: list[tuple[str, str]], comments: str = "",
-                           generated: str | None = None) -> ScreeningReport:
+                           generated: str | None = None,
+                           run_checks: list[ControlCheck] | None = None,
+                           program: str = "") -> ScreeningReport:
     from datetime import datetime
     return ScreeningReport(generated or datetime.now().astimezone().isoformat(
-        timespec="seconds"), settings, reviews, comments)
+        timespec="seconds"), settings, reviews, comments,
+        run_checks=list(run_checks or []), program=program)
 
 
 def screening_report_to_pdf(report: ScreeningReport) -> bytes:
-    """The screening review (one or many samples) as an A4 PDF, in memory."""
+    """The screening report (one or many sera) as an A4 PDF, in memory.
+
+    Per serum, in the order a reviewer signs it out: summary, final positive
+    list, controls, bead review with the reviewer's decisions, change from
+    earlier sera, DSA review, interpretation. Then the assay settings,
+    comments, numbered references, sign-off and disclaimer.
+    """
     kit = _PdfKit()
     pl = kit.pl
-    title = "HLA Antibody Screening Review"
+    title = "HLA Antibody Screening Report — Single Antigen Beads"
     story = [pl.Paragraph(title, kit.title), kit.p(f"Generated {report.generated}"),
              pl.Spacer(1, 6)]
     big = type(kit.body)("big", parent=kit.body, fontSize=13, leading=16,
@@ -4829,31 +5765,86 @@ def screening_report_to_pdf(report: ScreeningReport) -> bytes:
         marks = sorted({number[k] for k in refs if k in number})
         return text + (f" [{', '.join(map(str, marks))}]" if marks else "")
 
+    def checks_grid(checks: list[ControlCheck]):
+        return kit.grid(["Control", "Value", "Limit", "Status", "Note"],
+                        [[c.item, c.value, c.limit, c.status.upper(),
+                          cite(c.note or "-", c.refs)] for c in checks],
+                        [kit.width * f for f in (.2, .15, .16, .13, .36)])
+
+    if report.run_checks:
+        story += kit.section("Run controls", [checks_grid(report.run_checks)])
+
     for review in report.reviews:
-        story += [kit.heading(review.sample)]
+        heading = review.sample + (f" (well {review.well})" if review.well else "")
+        story += [kit.heading(heading)]
         summary = [("Positive beads", str(len(review.beads))),
-                   ("Likely false positive", str(review.count(FP_LIKELY))),
-                   ("Possible false positive", str(review.count(FP_POSSIBLE))),
-                   ("Supported by eplets", str(review.count(FP_SUPPORTED)))]
+                   ("Final positive", str(len(review.final_beads))),
+                   ("Excluded", str(len(review.excluded_beads))),
+                   ("Likely FP", str(review.count(FP_LIKELY))),
+                   ("Possible FP", str(review.count(FP_POSSIBLE)))]
+        if review.checks:
+            summary.append(("Controls", "review" if review.checks_to_review else "pass"))
         if review.donor_typed:
             summary.append(("DSA to review", str(len(review.dsa))))
         story.append(kit.boxed([[kit.p(k, kit.cell) for k, _ in summary],
                                 [kit.p(v, big) for _, v in summary]], "#555555",
                                [kit.width / len(summary)] * len(summary)))
         story.append(pl.Spacer(1, 6))
+
+        groups = final_antigens(review)
+        story.append(kit.p("Final positive list (antigen level)", kit.head))
+        story.append(kit.grid(
+            ["Class I", "Class II"] + (["Other"] if groups["Other"] else []),
+            [[", ".join(groups["Class I"]) or "none", ", ".join(groups["Class II"]) or "none"]
+             + ([", ".join(groups["Other"])] if groups["Other"] else [])]))
+        story.append(pl.Spacer(1, 6))
+
+        if review.checks:
+            story.append(kit.p("Controls for this serum", kit.head))
+            story.append(checks_grid(review.checks))
+            story.append(pl.Spacer(1, 6))
+
+        value_name = review.value_kind.upper()
         if review.beads:
+            with_nc = any(b.nc_serum is not None for b in review.beads)
+            story.append(kit.p("Positive beads: false-positive review and decision",
+                               kit.head))
             story.append(kit.grid(
-                ["Bead", "MFI", "Class", "Review", "Reason"],
-                [[b.label, str(b.mfi) + ("\n(borderline)" if b.borderline else ""),
-                  b.hla_class, b.verdict,
-                  cite(" ".join(b.reasons) or "-", b.refs)] for b in review.beads],
-                [kit.width * f for f in (.17, .08, .08, .15, .52)]))
+                ["Bead", value_name] + (["x NC"] if with_nc else [])
+                + ["Review", "Decision", "Reason"],
+                [[b.label, str(b.mfi)]
+                 + ([f"{b.over_nc:.0f}" if b.over_nc is not None else "-"] if with_nc else [])
+                 + [b.verdict + ("\n(borderline)" if b.borderline else ""),
+                    review.decision(b.label).upper(),
+                    cite(" ".join(b.reasons) or "-", b.refs)] for b in review.beads],
+                [kit.width * f for f in ((.16, .07, .06, .13, .14, .44) if with_nc
+                                         else (.17, .07, .14, .14, .48))]))
         else:
             story.append(kit.p(f"No bead at or above the cutoff ({review.cutoffs})."))
         if review.near:
             story.append(kit.p("Just under the cutoff (borderline negative, not called): "
                                + ", ".join(f"{label} {mfi} (cutoff {cut})"
                                            for label, mfi, cut in review.near), kit.cell))
+        if review.qc_excluded:
+            story.append(kit.p("Left out on QC (not called): " + ", ".join(review.qc_excluded),
+                               kit.cell))
+
+        history = review.history
+        if history is not None and history.records:
+            story.append(pl.Spacer(1, 6))
+            story.append(kit.p(f"Change from earlier sera (significant at "
+                               f"±{history.change_pct:g}%)", kit.head))
+            shown = history.changed or [t for t in history.trends if t.is_positive]
+            if shown:
+                story.append(kit.grid(
+                    ["Bead"] + [r.label for r in history.records] + ["Now", "Change", "Status"],
+                    [[t.label] + [("-" if v is None else str(v)) for v in t.history]
+                     + ["-" if t.current is None else str(t.current),
+                        "-" if t.pct is None else f"{t.change:+d} ({t.pct:+.0f}%)", t.status]
+                     for t in shown]))
+            for text, refs in history.warnings:
+                story.append(kit.p("! " + cite(text, refs), kit.cell))
+
         if review.donor_typed:
             story.append(pl.Spacer(1, 6))
             story.append(kit.p("Donor-specific antibodies, reviewed at allele level", kit.head))
@@ -4872,12 +5863,21 @@ def screening_report_to_pdf(report: ScreeningReport) -> bytes:
             if review.unmapped_donor:
                 story.append(kit.p("Donor entries without serology (not compared): "
                                    + ", ".join(review.unmapped_donor), kit.cell))
+        story.append(pl.Spacer(1, 6))
+        story.append(kit.p("Interpretation", kit.head))
+        for text, refs in screening_comments(review):
+            story.append(kit.p("• " + cite(text, refs), kit.cell))
         for note in review.notes:
             story.append(kit.p("• " + note, kit.cell))
-    story += kit.section("Settings", [kit.grid(
+    if report.guide:
+        guide = report.guide
+        story += kit.section(f"Program checks — {guide.label}", [kit.p(guide.focus, kit.cell)]
+                             + [kit.p("• " + cite(text, list(refs)), kit.cell)
+                                for text, refs in guide.screening])
+    story += kit.section("Assay and settings", [kit.grid(
         ["Setting", "Value"], [list(s) for s in report.settings],
         [kit.width * 0.35, kit.width * 0.65])])
-    story += kit.section("Comments", [kit.p(report.comments or "None.")])
+    story += kit.section("Reviewer's comments", [kit.p(report.comments or "None.")])
     story += kit.section("References", [kit.p(
         f"{i}. {r.citation} doi:{r.doi} (PMID {r.pmid})", kit.cell)
         for i, r in enumerate(report.references, start=1)])
